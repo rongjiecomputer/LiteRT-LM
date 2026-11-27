@@ -12,10 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: "Build Windows CLI (Manual)"
+name: "Build Windows CLI & Omni Runner (Manual)"
 
 on:
-  workflow_dispatch: ~
+  workflow_dispatch:
+    inputs:
+      build_wheels:
+        description: "Also build Python CLI wheels"
+        type: boolean
+        default: true
+      refresh_cache:
+        description: "Clean and refresh Bazel cache"
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,7 +32,7 @@ concurrency:
 
 jobs:
   build:
-    name: "Build-Win-CLI"
+    name: "Build-Win-CLI-Omni"
     runs-on: windows-latest
     defaults:
       run:
@@ -36,6 +45,7 @@ jobs:
       # create symlinks required by androidndk rules.
       ANDROID_NDK_HOME: ""
       PYTHON_VERSION: "3.13"
+      REFRESH_CACHE: ${{ inputs.refresh_cache }}
       GH_TOKEN: ${{ github.token }}
 
     steps:
@@ -63,6 +73,7 @@ jobs:
           $SHORT_SHA = "${{ github.sha }}".SubString(0, 8)
           echo "BAZEL_OUTPUT_BASE=${BAZEL_OUTPUT_BASE}-${SHORT_SHA}" >> "$env:GITHUB_ENV"
           echo "SHORT_SHA=${SHORT_SHA}" >> "$env:GITHUB_OUTPUT"
+
       - name: Clean Bazel cache if refreshing
         if: env.REFRESH_CACHE == 'true'
         continue-on-error: true
@@ -80,15 +91,24 @@ jobs:
             ${{ github.workflow }}-${{ hashFiles('**/WORKSPACE', '**/.bazelrc') }}-${{ hashFiles('**/BUILD*') }}-
             ${{ github.workflow }}-${{ hashFiles('**/WORKSPACE', '**/.bazelrc') }}-
             ${{ github.workflow }}-
-      - name: Build C++ binary
+
+      - name: Build C++ binaries (litert_lm_main, omni_runner, and DXC DLLs)
         run: |
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
-            build --disk_cache=~/.cache/bazel-windows `
+            build -c opt `
+            --disk_cache=~/.cache/bazel-windows `
             --deleted_packages=swift `
             --build_tag_filters='-nowindows' `
-            //runtime/engine:litert_lm_main
-      - name: Build Python CLI wheel
+            --define=litert_runtime_link_mode=dynamic `
+            //runtime/engine:litert_lm_main `
+            //omni:omni_runner `
+            //python/litert_lm:copy_dxcompiler_dll `
+            //python/litert_lm:copy_dxil_dll
+
+      - name: Build Python CLI wheels
+        if: ${{ inputs.build_wheels }}
         run: |
+          $DATE = Get-Date -Format "yyyyMMdd"
           bazel --output_base="$env:BAZEL_OUTPUT_BASE" `
             build --disk_cache=~/.cache/bazel-windows `
             --deleted_packages=swift `
@@ -96,36 +116,105 @@ jobs:
             --@rules_python//python/config_settings:python_version="$env:PYTHON_VERSION" `
             --define=PYPI_NIGHTLY=1 `
             --define=PYPI_NIGHTLY_DATE=$DATE `
-            -c opt //python/litert_lm:wheel //python/litert_lm_cli:wheel //python/litert_lm_builder:wheel
-      - name: Collect artifacts
+            -c opt `
+            //python/litert_lm:wheel `
+            //python/litert_lm_cli:wheel `
+            //python/litert_lm_builder:wheel
+
+      - name: Collect C++ binaries and runtime DLLs
         run: |
-          New-Item -ItemType Directory -Path "dist" -Force
-          $exe = "bazel-bin/runtime/engine/litert_lm_main.exe"
-          if (Test-Path $exe) {
-              Copy-Item $exe "dist/litert_lm_main.windows_x86_64.exe"
-              Write-Host "Collected: litert_lm_main.windows_x86_64.exe"
+          $binDir = "dist/bin"
+          New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+
+          # 1. Core executables
+          $binaries = @(
+              @{ Src = "bazel-bin/runtime/engine/litert_lm_main.exe"; Dst = "litert_lm_main.windows_x86_64.exe" },
+              @{ Src = "bazel-bin/omni/omni_runner.exe"; Dst = "omni_runner.exe" }
+          )
+          foreach ($b in $binaries) {
+              if (Test-Path $b.Src) {
+                  Copy-Item $b.Src (Join-Path $binDir $b.Dst)
+                  Write-Host "Collected: $($b.Dst)"
+              } else {
+                  Write-Error "Required binary not found: $($b.Src)"
+                  exit 1
+              }
+          }
+
+          # 2. Prebuilt Windows runtime & GPU accelerator DLLs (from Git LFS)
+          $prebuiltDir = "prebuilt/windows_x86_64"
+          if (Test-Path $prebuiltDir) {
+              Get-ChildItem -Path $prebuiltDir -Filter "*.dll" | ForEach-Object {
+                  Copy-Item $_.FullName $binDir
+                  Write-Host "Collected prebuilt DLL: $($_.Name)"
+              }
           } else {
-              Write-Warning "litert_lm_main.exe not found at $exe"
+              Write-Warning "Prebuilt DLL directory not found at $prebuiltDir"
           }
-          $paths = "bazel-bin/python/litert_lm_cli/", "bazel-bin/python/litert_lm/", "bazel-bin/python/litert_lm_builder/"
+
+          # 3. DirectX Shader Compiler DLLs (required for WebGPU / D3D12 backend)
+          $dxcDlls = @(
+              "bazel-bin/python/litert_lm/dxcompiler.dll",
+              "bazel-bin/python/litert_lm/dxil.dll"
+          )
+          foreach ($dll in $dxcDlls) {
+              if (Test-Path $dll) {
+                  Copy-Item $dll $binDir
+                  Write-Host "Collected DXC DLL: $(Split-Path $dll -Leaf)"
+              } else {
+                  Write-Warning "DXC DLL not found at $dll"
+              }
+          }
+
+          # 4. Any dynamically linked DLLs emitted alongside omni_runner
+          Get-ChildItem -Path "bazel-bin/omni" -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+              Copy-Item $_.FullName $binDir -Force
+              Write-Host "Collected omni DLL: $($_.Name)"
+          }
+
+          Write-Host "`nPackaged binary bundle (dist/bin):"
+          Get-ChildItem $binDir | Select-Object Name, @{Name="Size(KB)";Expression={[math]::Round($_.Length/1KB, 1)}}
+
+      - name: Collect Python wheels
+        if: ${{ inputs.build_wheels }}
+        run: |
+          $wheelDir = "dist/wheels"
+          New-Item -ItemType Directory -Path $wheelDir -Force | Out-Null
+
+          $paths = @(
+              "bazel-bin/python/litert_lm_cli/",
+              "bazel-bin/python/litert_lm/",
+              "bazel-bin/python/litert_lm_builder/"
+          )
           Get-ChildItem -Path $paths -Filter "*.whl" -ErrorAction SilentlyContinue | ForEach-Object {
-              Copy-Item $_.FullName "dist/"
-              Write-Host "Collected: $($_.Name)"
+              Copy-Item $_.FullName $wheelDir
+              Write-Host "Collected wheel: $($_.Name)"
           }
-          Write-Host "`nArtifacts:"
-          Get-ChildItem dist/ | Select-Object Name, @{Name="Size(KB)";Expression={[math]::Round($_.Length/1KB, 1)}}
-      - name: Upload artifacts
+
+          Write-Host "`nPackaged wheels (dist/wheels):"
+          Get-ChildItem $wheelDir | Select-Object Name, @{Name="Size(KB)";Expression={[math]::Round($_.Length/1KB, 1)}}
+
+      - name: Upload C++ & Omni Runner artifact
         uses: actions/upload-artifact@v4
         with:
-          name: litert-lm-windows-${{ github.ref_name }}-${{ steps.setup.outputs.SHORT_SHA }}
-          path: dist/
+          name: litert-lm-omni-windows-${{ github.ref_name }}-${{ steps.setup.outputs.SHORT_SHA }}
+          path: dist/bin/
           if-no-files-found: error
+
+      - name: Upload Python wheels artifact
+        if: ${{ inputs.build_wheels }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: litert-lm-wheels-windows-${{ github.ref_name }}-${{ steps.setup.outputs.SHORT_SHA }}
+          path: dist/wheels/
+          if-no-files-found: warn
 
       - name: Delete old cache entry if refreshing
         if: env.REFRESH_CACHE == 'true'
         continue-on-error: true
         run: |
           gh cache delete "${{ github.workflow }}-${{ hashFiles('**/WORKSPACE', '**/.bazelrc') }}-${{ hashFiles('**/BUILD*') }}-${{ github.sha }}"
+
       - name: Save Bazel cache
         if: env.REFRESH_CACHE == 'true' || steps.bazel-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
