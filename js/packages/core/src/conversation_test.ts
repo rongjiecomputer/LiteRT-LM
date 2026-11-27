@@ -14,9 +14,22 @@
  * limitations under the License.
  */
 
+// Placeholder for internal dependency on trusted resource url
+
 import {Conversation} from './conversation.js';
+import {ExecutorStats, Message} from './conversation_config.js';
+import {Engine} from './engine.js';
+import {loadLiteRtLm, unloadLiteRtLm} from './load_litertlm.js';
 import {Mutex} from './mutex.js';
-import {Conversation as WasmConversation, Engine as WasmEngine} from './wasm_binding_types.js';
+import {waitForWebGpuAdapter} from './testing/webgpu.js';
+import {Backend, Conversation as WasmConversation, Engine as WasmEngine, unwrapWasmResult} from './wasm_binding_types.js';
+
+const EXECUTOR_STATS: ExecutorStats = {
+  module_name: 'LLM',
+  metrics: {plain_steps: 1, mtp_rounds: 3},
+  latencies_us: {plain_step_time: 51234},
+  substats: [],
+};
 
 describe('Conversation', () => {
   let mockWasmConversation: jasmine.SpyObj<WasmConversation>;
@@ -39,21 +52,86 @@ describe('Conversation', () => {
         new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
 
     mockWasmConversation.sendMessage.and.returnValue(
-        Promise.resolve(JSON.stringify({role: 'model', content: 'hello'})));
+        Promise.resolve(JSON.stringify({role: 'assistant', content: 'hello'})));
 
     const response = await conversation.sendMessage('hi');
 
     expect(response.content).toBe('hello');
     expect(mockWasmConversation.sendMessage)
-        .toHaveBeenCalledWith(JSON.stringify({role: 'user', content: 'hi'}));
+        .toHaveBeenCalledWith(
+            JSON.stringify({role: 'user', content: 'hi'}), [], 0);
   });
+
+  it('forwards the visual token budget', async () => {
+    const conversation = new Conversation(
+        mockWasmConversation, mockWasmEngine, mockMutexes,
+        /* visualTokenBudget= */ 140);
+
+    mockWasmConversation.sendMessage.and.returnValue(
+        Promise.resolve(JSON.stringify({role: 'assistant', content: 'hello'})));
+
+    await conversation.sendMessage('hi');
+
+    expect(mockWasmConversation.sendMessage)
+        .toHaveBeenCalledWith(
+            JSON.stringify({role: 'user', content: 'hi'}), [], 140);
+  });
+
+  it('extracts binary image data into blobs array and forwards visualTokenBudget in streaming',
+     async () => {
+       const conversation = new Conversation(
+           mockWasmConversation, mockWasmEngine, mockMutexes,
+           /* visualTokenBudget= */ 280);
+
+       mockWasmConversation.sendMessageAsync.and.callFake(
+           (messageJson, blobs, callback, visualTokenBudget) => {
+             callback(
+                 JSON.stringify({role: 'assistant', content: 'apple'}), false,
+                 null);
+             callback(null, true, null);
+             return Promise.resolve();
+           });
+
+       const imageBytes = new Uint8Array([104, 105]);
+       const imageBlob = new Blob([new Uint8Array([1, 2, 3])]);
+       const stream = conversation.sendMessageStreaming({
+         role: 'user',
+         content: [
+           {type: 'image', data: imageBytes},
+           {type: 'image', data: imageBlob},
+           {type: 'image', data: 'aGk='},
+           {type: 'text', text: 'What is this?'},
+         ],
+       });
+
+       const reader = stream.getReader();
+       const chunk = await reader.read();
+       expect(chunk.done).toBeFalse();
+       expect(chunk.value?.content).toBe('apple');
+       const done = await reader.read();
+       expect(done.done).toBeTrue();
+
+       expect(mockWasmConversation.sendMessageAsync)
+           .toHaveBeenCalledWith(
+               JSON.stringify({
+                 role: 'user',
+                 content: [
+                   {type: 'image', blob_index: 0},
+                   {type: 'image', blob_index: 1},
+                   {type: 'image', blob: 'aGk='},
+                   {type: 'text', text: 'What is this?'},
+                 ],
+               }),
+               [imageBytes, new Uint8Array([1, 2, 3])],
+               jasmine.any(Function), 280);
+     });
 
   it('handles stream error and does not throw TypeError on close', async () => {
     const conversation =
         new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
 
     mockWasmConversation.sendMessageAsync.and.callFake(
-        (messageJson, callback) => {
+        (messageJson, blobs, callback) => {
           callback(null, false, 'Some WASM error');
           return Promise.resolve();
         });
@@ -67,16 +145,212 @@ describe('Conversation', () => {
     await new Promise(resolve => setTimeout(resolve, 50));
   });
 
-  it('clones conversation properly and allows independent message sending',
+  it('returns the end of turn with the response', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+
+    mockWasmConversation.sendMessage.and.resolveTo(JSON.stringify({
+      role: 'assistant',
+      content: 'hello',
+      finish_reason: 'stop',
+      executor_stats: EXECUTOR_STATS,
+    }));
+
+    const response = await conversation.sendMessage('hi');
+
+    expect(response.content).toBe('hello');
+    expect(response.finish_reason).toBe('stop');
+    expect(response.executor_stats as unknown).toEqual(EXECUTOR_STATS);
+  });
+
+  it('leaves the end-of-turn fields out of messages it sends', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+    mockWasmConversation.sendMessage.and.resolveTo(
+        JSON.stringify({role: 'assistant', content: 'hello'}));
+
+    await conversation.sendMessage({
+      role: 'assistant',
+      content: 'hello',
+      finish_reason: 'stop',
+      executor_stats: EXECUTOR_STATS,
+    });
+
+    expect(mockWasmConversation.sendMessage)
+        .toHaveBeenCalledWith(
+            JSON.stringify({role: 'assistant', content: 'hello'}), [], 0);
+  });
+
+  it('streams the end of turn as the last element', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+
+    mockWasmConversation.sendMessageAsync.and.callFake(
+        (messageJson, blobs, callback) => {
+          callback(
+              JSON.stringify({role: 'assistant', content: 'hello'}), false,
+              null);
+          callback(
+              JSON.stringify({
+                role: 'assistant',
+                finish_reason: 'max_tokens',
+                executor_stats: EXECUTOR_STATS,
+              }),
+              true, null);
+          return Promise.resolve();
+        });
+
+    const chunks: Message[] = [];
+    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.length).toBe(2);
+    expect(chunks[0].content).toBe('hello');
+    expect(chunks[0].finish_reason).toBeUndefined();
+    expect(chunks[1] as unknown).toEqual({
+      role: 'assistant',
+      finish_reason: 'max_tokens',
+      executor_stats: EXECUTOR_STATS,
+    });
+  });
+
+  it('streams no end of turn for the legacy null final chunk', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+    mockWasmConversation.sendMessageAsync.and.callFake(
+        (messageJson, blobs, callback) => {
+          callback(null, true, null);
+          return Promise.resolve();
+        });
+
+    const reader = conversation.sendMessageStreaming('hi').getReader();
+
+    expect((await reader.read()).done).toBeTrue();
+  });
+
+  it('parses the shared end-of-turn testdata', async () => {
+    // The tests of every binding parse this file, and the C++
+    // end_of_turn_test checks that it matches the writer.
+    const response = await fetch('/testdata/end_of_turn.json');
+    expect(response.ok).toBeTrue();
+    const endOfTurnJson = await response.text();
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+    mockWasmConversation.sendMessageAsync.and.callFake(
+        (messageJson, blobs, callback) => {
+          callback(endOfTurnJson, true, null);
+          return Promise.resolve();
+        });
+
+    const chunks: Message[] = [];
+    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+      chunks.push(chunk);
+    }
+
+    // Unknown keys like `future_field` pass through, like in sync responses.
+    expect(chunks.length).toBe(1);
+    expect(chunks[0] as unknown).toEqual({
+      role: 'assistant',
+      finish_reason: 'max_tokens',
+      executor_stats: {
+        module_name: 'LLM',
+        metrics: {plain_steps: 3, acceptance_rate: 0.5},
+        latencies_us: {plain_step_time: 51234},
+        substats: [{
+          module_name: 'Drafter',
+          metrics: {draft_steps: 2},
+          latencies_us: {},
+          substats: [],
+        }],
+      },
+      future_field: {ignored: [1]},
+    });
+  });
+
+  it('drops a malformed end of turn without failing the stream', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+    mockWasmConversation.sendMessageAsync.and.callFake(
+        (messageJson, blobs, callback) => {
+          callback(
+              JSON.stringify({role: 'assistant', content: 'hello'}), false,
+              null);
+          callback('not json', true, null);
+          return Promise.resolve();
+        });
+
+    const chunks: Message[] = [];
+    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.length).toBe(1);
+    expect(chunks[0].content).toBe('hello');
+  });
+
+  it('streams malformed executor stats as null', async () => {
+    const conversation =
+        new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+    mockWasmConversation.sendMessageAsync.and.callFake(
+        (messageJson, blobs, callback) => {
+          callback(
+              JSON.stringify({
+                role: 'assistant',
+                finish_reason: 'stop',
+                executor_stats: 3,
+              }),
+              true, null);
+          return Promise.resolve();
+        });
+
+    const chunks: Message[] = [];
+    for await (const chunk of conversation.sendMessageStreaming('hi')) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.length).toBe(1);
+    expect(chunks[0] as unknown).toEqual({
+      role: 'assistant',
+      finish_reason: 'stop',
+      executor_stats: null,
+    });
+  });
+
+  it('streams no end of turn when the turn fails after its final chunk',
      async () => {
        const conversation =
            new Conversation(mockWasmConversation, mockWasmEngine, mockMutexes);
+       mockWasmConversation.sendMessageAsync.and.callFake(
+           (messageJson, blobs, callback) => {
+             callback(
+                 JSON.stringify({
+                   role: 'assistant',
+                   finish_reason: 'stop',
+                   executor_stats: null,
+                 }),
+                 true, null);
+             return Promise.resolve();
+           });
+       mockWasmEngine.waitUntilDone.and.rejectWith(
+           new Error('Execution failed'));
+
+       const reader = conversation.sendMessageStreaming('hi').getReader();
+
+       await expectAsync(reader.read()).toBeRejectedWithError('Execution failed');
+     });
+
+  it('clones conversation properly and allows independent message sending',
+     async () => {
+       const conversation = new Conversation(
+           mockWasmConversation, mockWasmEngine, mockMutexes,
+           /* visualTokenBudget= */ 70);
 
        const mockClonedWasmConversation = jasmine.createSpyObj(
            'WasmConversation', ['sendMessage', 'delete']);
        mockWasmConversation.clone.and.returnValue(mockClonedWasmConversation);
        mockClonedWasmConversation.sendMessage.and.returnValue(Promise.resolve(
-           JSON.stringify({role: 'model', content: 'cloned response'})));
+           JSON.stringify({role: 'assistant', content: 'cloned response'})));
 
        const clonedConversation = await conversation.clone();
        expect(clonedConversation).toBeDefined();
@@ -86,7 +360,7 @@ describe('Conversation', () => {
        expect(response.content).toBe('cloned response');
        expect(mockClonedWasmConversation.sendMessage)
            .toHaveBeenCalledWith(
-               JSON.stringify({role: 'user', content: 'test'}));
+               JSON.stringify({role: 'user', content: 'test'}), [], 70);
      });
 
   it('throws an error when cloning a busy conversation', async () => {
@@ -96,7 +370,7 @@ describe('Conversation', () => {
     mockWasmConversation.sendMessage.and.returnValue(
         new Promise<string>(resolve => {
           finishSend = () =>
-              resolve(JSON.stringify({role: 'model', content: 'done'}));
+              resolve(JSON.stringify({role: 'assistant', content: 'done'}));
         }));
 
     const p = conversation.sendMessage('hi');
@@ -104,5 +378,300 @@ describe('Conversation', () => {
         .toBeRejectedWithError(/Conversation is busy/);
     finishSend();
     await p;
+  });
+
+  describe('Engine.createConversation ConversationConfig defaults', () => {
+    let createCustomSpy: jasmine.Spy;
+    let createDefaultSpy: jasmine.Spy;
+    let mockSessionConfig: {
+      delete: jasmine.Spy; setVisionModalityEnabled: jasmine.Spy;
+      setAudioModalityEnabled: jasmine.Spy;
+      setMaxOutputTokens: jasmine.Spy;
+    };
+    let mockConversationConfig: {delete: jasmine.Spy};
+
+    function createTestEngine(backend: Backend, options: {
+      useAutosizedRingbuffers?: boolean;
+      visionBackend?: Backend;
+      audioBackend?: Backend;
+    } = {}): Engine {
+      mockSessionConfig = {
+        delete: jasmine.createSpy('sessionConfig.delete'),
+        setVisionModalityEnabled:
+            jasmine.createSpy('sessionConfig.setVisionModalityEnabled'),
+        setAudioModalityEnabled:
+            jasmine.createSpy('sessionConfig.setAudioModalityEnabled'),
+        setMaxOutputTokens:
+            jasmine.createSpy('sessionConfig.setMaxOutputTokens'),
+      };
+      mockConversationConfig = {
+        delete: jasmine.createSpy('conversationConfig.delete')
+      };
+      createCustomSpy = jasmine.createSpy('createCustom')
+                            .and.returnValue(mockConversationConfig);
+      createDefaultSpy = jasmine.createSpy('createDefault')
+                             .and.returnValue(mockConversationConfig);
+      const mockWasm = {
+        SessionConfig: {
+          createDefault: () => mockSessionConfig,
+        },
+        ConversationConfig: {
+          createCustom: createCustomSpy,
+          createDefault: createDefaultSpy,
+        },
+        Conversation: {
+          create: jasmine.createSpy('Conversation.create')
+                      .and.resolveTo(mockWasmConversation),
+        },
+      };
+      return Object.assign(Object.create(Engine.prototype), {
+        wasm: mockWasm,
+        engine: mockWasmEngine,
+        settings: {
+          backend,
+          visionBackend: options.visionBackend,
+          audioBackend: options.audioBackend,
+          mainExecutorSettings: {
+            backendConfig: {
+              use_autosized_ringbuffers:
+                  options.useAutosizedRingbuffers ?? false,
+            },
+          },
+        },
+        mutexes: mockMutexes,
+      }) as Engine;
+    }
+
+    it('uses ConversationConfig.createDefault when no config is passed on text-only engines',
+       async () => {
+         const engine = createTestEngine(Backend.GPU_ARTISAN);
+         await engine.createConversation();
+         expect(createDefaultSpy).toHaveBeenCalledWith(mockWasmEngine);
+         expect(createCustomSpy).not.toHaveBeenCalled();
+       });
+
+    it('leaves unset booleans undefined when no config is passed on multimodal engines',
+       async () => {
+         const engine = createTestEngine(
+             Backend.GPU_ARTISAN, {visionBackend: Backend.GPU});
+         await engine.createConversation();
+         expect(createDefaultSpy).not.toHaveBeenCalled();
+         expect(mockSessionConfig.setVisionModalityEnabled)
+             .toHaveBeenCalledWith(true);
+         expect(createCustomSpy)
+             .toHaveBeenCalledWith(
+                 mockWasmEngine, mockSessionConfig, undefined, undefined,
+                 undefined, '');
+       });
+
+    it('leaves unset booleans undefined for empty and partial configs across backends',
+       async () => {
+         for (const [backend, useAutosizedRingbuffers] of [
+                  [Backend.GPU_ARTISAN, true],
+                  [Backend.GPU_ARTISAN, false],
+                  [Backend.GPU, false],
+                  [Backend.CPU, false],
+         ] as const) {
+           const emptyEngine =
+               createTestEngine(backend, {useAutosizedRingbuffers});
+           await emptyEngine.createConversation({});
+           expect(createCustomSpy)
+               .toHaveBeenCalledWith(
+                   mockWasmEngine, mockSessionConfig, undefined, undefined,
+                   undefined, '');
+
+           const partialEngine =
+               createTestEngine(backend, {useAutosizedRingbuffers});
+           await partialEngine.createConversation({
+             sessionConfig: {maxOutputTokens: 64},
+             preface: {messages: [{role: 'system', content: 'Be brief.'}]},
+           });
+           expect(mockSessionConfig.setMaxOutputTokens)
+               .toHaveBeenCalledWith(64);
+           expect(createCustomSpy)
+               .toHaveBeenCalledWith(
+                   mockWasmEngine, mockSessionConfig, undefined, undefined,
+                   undefined,
+                   JSON.stringify(
+                       {messages: [{role: 'system', content: 'Be brief.'}]}));
+         }
+       });
+
+    it('forwards explicit ConversationConfig boolean overrides', async () => {
+      const gpuArtisanEngine = createTestEngine(
+          Backend.GPU_ARTISAN, {useAutosizedRingbuffers: true});
+      await gpuArtisanEngine.createConversation({
+        enableConstrainedDecoding: true,
+        prefillPrefaceOnInit: true,
+        filterChannelContentFromKvCache: false,
+      });
+      expect(createCustomSpy)
+          .toHaveBeenCalledWith(
+              mockWasmEngine, mockSessionConfig, true, true, false, '');
+
+      const cpuEngine = createTestEngine(Backend.CPU);
+      await cpuEngine.createConversation({
+        enableConstrainedDecoding: false,
+        prefillPrefaceOnInit: false,
+        filterChannelContentFromKvCache: true,
+      });
+      expect(createCustomSpy)
+          .toHaveBeenCalledWith(
+              mockWasmEngine, mockSessionConfig, false, false, true, '');
+    });
+
+    it('leaves the end-of-turn fields out of the preface', async () => {
+      const engine = createTestEngine(Backend.CPU);
+      await engine.createConversation({
+        preface: {
+          messages: [{
+            role: 'assistant',
+            content: 'hello',
+            finish_reason: 'stop',
+            executor_stats: EXECUTOR_STATS,
+          }],
+        },
+      });
+      expect(createCustomSpy)
+          .toHaveBeenCalledWith(
+              mockWasmEngine, mockSessionConfig, undefined, undefined,
+              undefined,
+              JSON.stringify(
+                  {messages: [{role: 'assistant', content: 'hello'}]}));
+    });
+  });
+
+  describe('ConversationConfig WASM C++ defaults', () => {
+    const CPU_MODEL_PATH = '/models/tiny_gemma.litertlm';
+    const GPU_ARTISAN_MODEL_PATH = '/models/gemma3-1b-hw.litertlm';
+
+    async function servesLiteRtLmFile(path: string): Promise<boolean> {
+      try {
+        const response = await fetch(path);
+        if (!response.ok || !response.body) {
+          return false;
+        }
+        const reader = response.body.getReader();
+        const {value} = await reader.read();
+        await reader.cancel();
+        return new TextDecoder().decode(value?.subarray(0, 8)) === 'LITERTLM';
+      } catch {
+        return false;
+      }
+    }
+
+    it('produces identical effective C++ ConversationConfig values for no args, {}, and partial configs',
+       async () => {
+         if (!(await servesLiteRtLmFile(CPU_MODEL_PATH))) {
+           pending('The local models are not served at /models.');
+           return;
+         }
+         unloadLiteRtLm();
+         const liteRtLm = await loadLiteRtLm('/wasm');
+         const wasm = liteRtLm.liteRtLmWasm;
+
+         const cpuEngine = await Engine.create({
+           model: CPU_MODEL_PATH,
+           backend: Backend.CPU,
+           mainExecutorSettings: {maxNumTokens: 128},
+         });
+         try {
+           const internalEngine =
+               (cpuEngine as unknown as {engine: WasmEngine}).engine;
+           const defaultCfg = unwrapWasmResult(
+               wasm.ConversationConfig.createDefault(internalEngine));
+           const sessionCfg = wasm.SessionConfig.createDefault();
+           const emptyCustomCfg =
+               unwrapWasmResult(wasm.ConversationConfig.createCustom(
+                   internalEngine, sessionCfg, undefined, undefined, undefined,
+                   ''));
+           const partialSessionCfg = wasm.SessionConfig.createDefault();
+           partialSessionCfg.setMaxOutputTokens(32);
+           const partialCustomCfg =
+               unwrapWasmResult(wasm.ConversationConfig.createCustom(
+                   internalEngine, partialSessionCfg, undefined, undefined,
+                   undefined,
+                   JSON.stringify(
+                       {messages: [{role: 'system', content: 'Hi'}]})));
+           const overriddenCustomCfg =
+               unwrapWasmResult(wasm.ConversationConfig.createCustom(
+                   internalEngine, sessionCfg, true, true, false, ''));
+           try {
+             const snapshot = (cfg: typeof defaultCfg) => ({
+               constrainedDecodingEnabled: cfg.constrainedDecodingEnabled(),
+               prefillPrefaceOnInit: cfg.prefillPrefaceOnInit(),
+               filterChannelContentFromKvCache:
+                   cfg.filterChannelContentFromKvCache(),
+               enableRewinding: cfg.enableRewinding(),
+             });
+             expect(snapshot(defaultCfg)).toEqual({
+               constrainedDecodingEnabled: false,
+               prefillPrefaceOnInit: false,
+               filterChannelContentFromKvCache: true,
+               enableRewinding: false,
+             });
+             expect(snapshot(emptyCustomCfg)).toEqual(snapshot(defaultCfg));
+             expect(snapshot(partialCustomCfg)).toEqual(snapshot(defaultCfg));
+             expect(snapshot(overriddenCustomCfg)).toEqual({
+               constrainedDecodingEnabled: true,
+               prefillPrefaceOnInit: true,
+               filterChannelContentFromKvCache: false,
+               enableRewinding: false,
+             });
+           } finally {
+             defaultCfg.delete();
+             emptyCustomCfg.delete();
+             partialCustomCfg.delete();
+             overriddenCustomCfg.delete();
+             sessionCfg.delete();
+             partialSessionCfg.delete();
+           }
+         } finally {
+           await cpuEngine.delete();
+         }
+
+         if ((await servesLiteRtLmFile(GPU_ARTISAN_MODEL_PATH)) &&
+             (await waitForWebGpuAdapter())) {
+           for (const [useAutosizedRingbuffers, expectedRewinding] of [
+                    [false, true],
+                    [true, false],
+           ] as const) {
+             const gpuEngine = await Engine.create({
+               model: GPU_ARTISAN_MODEL_PATH,
+               mainExecutorSettings: {
+                 maxNumTokens: 128,
+                 backendConfig: {
+                   use_autosized_ringbuffers: useAutosizedRingbuffers,
+                 },
+               },
+             });
+             try {
+               const internalEngine =
+                   (gpuEngine as unknown as {engine: WasmEngine}).engine;
+               const defaultCfg = unwrapWasmResult(
+                   wasm.ConversationConfig.createDefault(internalEngine));
+               const sessionCfg = wasm.SessionConfig.createDefault();
+               const customCfg =
+                   unwrapWasmResult(wasm.ConversationConfig.createCustom(
+                       internalEngine, sessionCfg, undefined, undefined,
+                       undefined, ''));
+               try {
+                 expect(defaultCfg.filterChannelContentFromKvCache())
+                     .toBe(true);
+                 expect(customCfg.filterChannelContentFromKvCache()).toBe(true);
+                 expect(defaultCfg.enableRewinding()).toBe(expectedRewinding);
+                 expect(customCfg.enableRewinding()).toBe(expectedRewinding);
+               } finally {
+                 defaultCfg.delete();
+                 customCfg.delete();
+                 sessionCfg.delete();
+               }
+             } finally {
+               await gpuEngine.delete();
+             }
+           }
+         }
+       },
+       120_000);
   });
 });

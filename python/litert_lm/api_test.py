@@ -15,10 +15,12 @@
 """Standalone structural verification suite for pre-built LiteRT-LM PyPI wheels."""
 
 import argparse
+import os
 import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import litert_lm
 
 
@@ -37,14 +39,16 @@ def verify_comprehensive_e2e_suite(model_path: pathlib.Path):
       engine.create_conversation() as conversation,
   ):
     msg1 = conversation.send_message("What is the capital of France?")
-    text1 = msg1["content"][0]["text"]
+    assert isinstance(msg1, litert_lm.Message)
+    text1 = str(msg1)
     print(f"   Turn 1 Response: '{text1.strip()}'")
     assert (
         "paris" in text1.lower()
     ), f"Turn 1 Failure: Expected 'Paris', got '{text1}'"
 
     msg2 = conversation.send_message("And what country is that city in?")
-    text2 = msg2["content"][0]["text"]
+    assert isinstance(msg2, litert_lm.Message)
+    text2 = str(msg2)
     print(f"   Turn 2 Response: '{text2.strip()}'")
     assert (
         "france" in text2.lower()
@@ -59,13 +63,9 @@ def verify_comprehensive_e2e_suite(model_path: pathlib.Path):
     stream = conversation.send_message_async("What is 2 + 2?")
     chunks = []
     for chunk in stream:
-      if (
-          isinstance(chunk, dict)
-          and "content" in chunk
-          and chunk["content"]
-          and "text" in chunk["content"][0]
-      ):
-        chunks.append(chunk["content"][0]["text"])
+      assert isinstance(chunk, litert_lm.Message)
+      if str(chunk):
+        chunks.append(str(chunk))
     full_async_text = "".join(chunks)
     print(f"   Async Stream Output: '{full_async_text.strip()}'")
     assert (
@@ -79,7 +79,7 @@ def verify_comprehensive_e2e_suite(model_path: pathlib.Path):
       engine.create_conversation() as conversation,
   ):
     resp_emoji = conversation.send_message("What is the emoji of strawberry?")
-    text_emoji = resp_emoji["content"][0]["text"]
+    text_emoji = str(resp_emoji)
     print(f"   Emoji Output: '{text_emoji.strip()}'")
     assert (
         "🍓" in text_emoji or "strawberry" in text_emoji.lower()
@@ -104,7 +104,7 @@ def verify_comprehensive_e2e_suite(model_path: pathlib.Path):
       engine.create_conversation(tools=[get_weather]) as conversation,
   ):
     resp_tool = conversation.send_message("What's the weather in London?")
-    text_tool = resp_tool["content"][0]["text"]
+    text_tool = str(resp_tool)
     print(f"   Tool Execution Response: '{text_tool.strip()}'")
     assert (
         "sunny" in text_tool.lower() and "london" in text_tool.lower()
@@ -132,67 +132,69 @@ def verify_comprehensive_e2e_suite(model_path: pathlib.Path):
   # 6. Multi-Modal Vision Preface Test
   print("\n6️⃣ Testing Multi-Modal Vision Preface (Image History)...")
   repo_root = pathlib.Path(__file__).resolve().parent.parent.parent
-  apple_img = (
-      repo_root / "runtime/components/preprocessor/testdata/apple.png"
-  )
-  if apple_img.exists():
-    messages = [
-        litert_lm.Message.user(
-            litert_lm.Contents.of(
-                litert_lm.Content.ImageFile(str(apple_img)),
-                "Describe this image.",
-            )
-        ),
-        litert_lm.Message.model(
-            litert_lm.Contents.of("This is an image of an apple.")
-        ),
-    ]
-    with (
-        litert_lm.Engine(
-            str(model_path),
-            vision_backend=litert_lm.Backend.CPU(),
-            max_num_tokens=4096,
-        ) as engine,
-        engine.create_conversation(messages=messages) as conversation,
-    ):
-      resp_vision = conversation.send_message(
-          "How many apples are there in the image?"
-      )
-      text_vision = resp_vision["content"][0]["text"]
-      print(f"   Vision Preface Output: '{text_vision.strip()}'")
-      assert re.search(
-          r"two|2|one|1|apple", text_vision.lower()
-      ), f"Vision Preface Failure: Got '{text_vision}'"
-  else:
-    print(
-        f"   ⚠️ Skipping Vision Preface test (image not found at {apple_img})"
+  apple_img = repo_root / "support/preprocessor/testdata/apple.png"
+  if not apple_img.exists():
+    raise FileNotFoundError(
+        f"❌ Vision test image location changed or missing at {apple_img}. "
+        "Failing remaining tests."
     )
+
+  messages = [
+      litert_lm.Message.user(
+          litert_lm.Contents.of(
+              litert_lm.Content.ImageFile(str(apple_img)),
+              "Describe this image.",
+          )
+      ),
+      litert_lm.Message.model(
+          litert_lm.Contents.of("This is an image of an apple.")
+      ),
+  ]
+  with (
+      litert_lm.Engine(
+          str(model_path),
+          vision_backend=litert_lm.Backend.CPU(),
+          max_num_tokens=4096,
+      ) as engine,
+      engine.create_conversation(messages=messages) as conversation,
+  ):
+    resp_vision = conversation.send_message(
+        "How many apples are there in the image?"
+    )
+    text_vision = str(resp_vision)
+    print(f"   Vision Preface Output: '{text_vision.strip()}'")
+    assert re.search(
+        r"two|2|one|1|apple", text_vision.lower()
+    ), f"Vision Preface Failure: Got '{text_vision}'"
 
   # 7. Multi-Modal Audio Transcription Test
   print("\n7️⃣ Testing Multi-Modal Audio Transcription...")
   audio_wav = repo_root / "runtime/testdata/have_a_wonderful_day.wav"
-  if audio_wav.exists():
-    with (
-        litert_lm.Engine(
-            str(model_path),
-            audio_backend=litert_lm.Backend.CPU(),
-            max_num_tokens=4096,
-        ) as engine,
-        engine.create_conversation() as conversation,
-    ):
-      resp_audio = conversation.send_message(
-          litert_lm.Contents.of(
-              litert_lm.Content.AudioFile(str(audio_wav)),
-              "Transcribe this audio.",
-          )
-      )
-      text_audio = resp_audio["content"][0]["text"]
-      print(f"   Audio Transcription Output: '{text_audio.strip()}'")
-      assert (
-          "wonderful" in text_audio.lower() and "day" in text_audio.lower()
-      ), f"Audio Failure: Got '{text_audio}'"
-  else:
-    print(f"   ⚠️ Skipping Audio test (file not found at {audio_wav})")
+  if not audio_wav.exists():
+    raise FileNotFoundError(
+        f"❌ Audio test file location changed or missing at {audio_wav}. "
+        "Failing remaining tests."
+    )
+
+  with (
+      litert_lm.Engine(
+          str(model_path),
+          audio_backend=litert_lm.Backend.CPU(),
+          max_num_tokens=4096,
+      ) as engine,
+      engine.create_conversation() as conversation,
+  ):
+    resp_audio = conversation.send_message(
+        litert_lm.Contents.of(
+            litert_lm.Content.AudioFile(str(audio_wav)),
+            "Transcribe this audio.",
+        )
+    )
+    text_audio = str(resp_audio)
+    print(f"   Audio Transcription Output: '{text_audio.strip()}'")
+    assert (
+        "wonderful" in text_audio.lower() and "day" in text_audio.lower()
+    ), f"Audio Failure: Got '{text_audio}'"
 
   print(
       "\n🎉 ALL 7 COMPREHENSIVE ENTERPRISE VERIFICATION GATES PASSED 100%"
@@ -207,12 +209,14 @@ def verify_gpu_suite(model_path: pathlib.Path):
   print("------------------------------------------------")
   with (
       litert_lm.Engine(
-          str(model_path), backend=litert_lm.Backend.GPU(), max_num_tokens=4096
+          str(model_path),
+          backend=litert_lm.Backend.GPU(),
+          max_num_tokens=4096,
       ) as engine,
       engine.create_conversation() as conversation,
   ):
     msg = conversation.send_message("What is the capital of France?")
-    text = msg["content"][0]["text"]
+    text = str(msg)
     print(f"   GPU Response: '{text.strip()}'")
     assert "paris" in text.lower(), f"GPU Failure: Got '{text}'"
   print("   ✅ GPU Hardware Acceleration Passed!")
@@ -226,27 +230,38 @@ def main():
   litert_lm.set_min_log_severity(litert_lm.LogSeverity.INFO)
 
   # Target GCS model cached in temporary storage
-  model_dir = pathlib.Path("/tmp/litert_lm_models")
+  model_dir = pathlib.Path(tempfile.gettempdir()) / "litert_lm_models"
   model_dir.mkdir(parents=True, exist_ok=True)
   target_model = model_dir / "gemma-4-E2B-it.litertlm"
 
   if not target_model.exists():
-    gcs_url = "gs://litert-lm-api/models/gemma-4-E2B-it.litertlm"
-    print(f"⏬ Downloading verification model from {gcs_url}...")
+    kokoro_gfile_dir = os.environ.get("KOKORO_GFILE_DIR")
+    if kokoro_gfile_dir:
+      gfile_model = (
+          pathlib.Path(kokoro_gfile_dir) / "gemma-4-E2B-it.litertlm"
+      )
+      if gfile_model.exists():
+        print("✅ Found pre-fetched model in KOKORO_GFILE_DIR", flush=True)
+        shutil.copy(gfile_model, target_model)
+
+  if not target_model.exists():
+    gcs_url = "gs://litert-lm-model/gemma-4-E2B-it.litertlm"
+    print(f"⏬ Downloading verification model from {gcs_url}...", flush=True)
     gcs_http_url = (
-        "https://storage.googleapis.com/litert-lm-api/models/gemma-4-E2B-it.litertlm"
+        "https://storage.googleapis.com/litert-lm-model/gemma-4-E2B-it.litertlm"
     )
     hf_url = (
         "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/"
         "resolve/main/gemma-4-E2B-it.litertlm"
     )
     cmds = [
-        ("gcs url", ["gcloud", "storage", "cp", gcs_url, str(target_model)]),
         (
             "http url",
             [
                 "curl",
                 "-fL",
+                "--connect-timeout",
+                "15",
                 "--retry",
                 "5",
                 gcs_http_url,
@@ -254,27 +269,43 @@ def main():
                 str(target_model),
             ],
         ),
+        ("gcs url", ["gcloud", "storage", "cp", gcs_url, str(target_model)]),
         (
             "hf url",
-            ["curl", "-fL", "--retry", "5", hf_url, "-o", str(target_model)],
+            [
+                "curl",
+                "-fL",
+                "--connect-timeout",
+                "15",
+                "--retry",
+                "5",
+                hf_url,
+                "-o",
+                str(target_model),
+            ],
         ),
     ]
     for source_name, cmd in cmds:
       executable = shutil.which(cmd[0])
       if not executable:
         continue
-      print(f"Downloading model using {source_name}...")
+      print(f"Downloading model using {source_name}...", flush=True)
       full_cmd = [executable] + cmd[1:]
-      if (
-          subprocess.run(
-              full_cmd,
-              check=False,
-              stdout=subprocess.DEVNULL,
-              stderr=subprocess.DEVNULL,
-          ).returncode
-          == 0
-      ):
-        break
+      try:
+        if (
+            subprocess.run(
+                full_cmd,
+                check=False,
+                timeout=300,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        ):
+          break
+      except subprocess.TimeoutExpired:
+        print(f"⚠️ Download attempt using {source_name} timed out after 300s.")
+        continue
     else:
       if target_model.exists():
         target_model.unlink(missing_ok=True)

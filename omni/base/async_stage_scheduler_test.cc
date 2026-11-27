@@ -24,11 +24,12 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/notification.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "omni/base/stage.h"
 #include "runtime/framework/threadpool.h"
 
-namespace litert_lm::omni {
+namespace litert::omni {
 namespace {
 
 // Dummy source stage producing items from a list.
@@ -37,6 +38,8 @@ class TestSourceStage : public SingleThreadedStageWithDeque<int> {
   explicit TestSourceStage(std::vector<int> items) : items_(std::move(items)) {}
 
  protected:
+  void ResetInternal() override { index_ = 0; }
+
   bool NeedScheduleInternal() const override { return index_ < items_.size(); }
 
   absl::Status ScheduleInternal() override {
@@ -149,5 +152,144 @@ TEST(AsyncStageSchedulerTest, StopSafely) {
   EXPECT_TRUE(scheduler.Stop(absl::Seconds(1)).ok());
 }
 
+class IdleSourceStage : public SingleThreadedStageWithDeque<int> {
+ protected:
+  bool NeedScheduleInternal() const override { return false; }
+  absl::Status ScheduleInternal() override { return absl::OkStatus(); }
+};
+
+TEST(AsyncStageSchedulerTest, StopWhileWaitingForIdleStageDoesNotDeadlock) {
+  IdleSourceStage stage1;
+  TestTransformStage stage2(&stage1);
+
+  ::litert::lm::ThreadPool pool("test_pool", 4);
+  std::vector<internal::StageBase*> stages = {&stage1, &stage2};
+
+  AsyncStageScheduler<std::string> scheduler(
+      stages, &stage2, &pool,
+      [](absl::StatusOr<std::string> res) -> absl::Status {
+        return absl::OkStatus();
+      });
+
+  ASSERT_TRUE(scheduler.Start().ok());
+  // Give worker thread time to enter WaitForAnyStagesReadyOrStopped().
+  absl::SleepFor(absl::Milliseconds(20));
+
+  absl::Time start_time = absl::Now();
+  EXPECT_TRUE(scheduler.Stop(absl::Seconds(5)).ok());
+  EXPECT_LT(absl::Now() - start_time, absl::Seconds(1));
+}
+
+class BlockingSourceStage : public SingleThreadedStageWithDeque<int> {
+ public:
+  void NotifyTaskStarted() { task_started_.Notify(); }
+  void WaitForTaskStarted() { task_started_.WaitForNotification(); }
+  void AllowTaskFinish() { allow_finish_.Notify(); }
+  bool IsTaskFinished() const { return task_finished_.HasBeenNotified(); }
+
+ protected:
+  bool NeedScheduleInternal() const override { return !scheduled_; }
+
+  absl::Status ScheduleInternal() override {
+    absl::Cleanup cleanup = [this] {
+      SetState(State::kIdle);
+      task_finished_.Notify();
+    };
+    scheduled_ = true;
+    task_started_.Notify();
+    allow_finish_.WaitForNotification();
+    PushOutput(42);
+    return absl::OkStatus();
+  }
+
+ private:
+  bool scheduled_ = false;
+  absl::Notification task_started_;
+  absl::Notification allow_finish_;
+  absl::Notification task_finished_;
+};
+
+TEST(AsyncStageSchedulerTest, StopWaitsForInFlightTaskCompletion) {
+  BlockingSourceStage stage1;
+  TestTransformStage stage2(&stage1);
+
+  ::litert::lm::ThreadPool pool("test_pool", 4);
+  std::vector<internal::StageBase*> stages = {&stage1, &stage2};
+
+  AsyncStageScheduler<std::string> scheduler(
+      stages, &stage2, &pool,
+      [](absl::StatusOr<std::string> res) -> absl::Status {
+        return absl::OkStatus();
+      });
+
+  ASSERT_TRUE(scheduler.Start().ok());
+  stage1.WaitForTaskStarted();
+
+  // Unblock stage1 shortly after calling Stop() on another thread.
+  ::litert::lm::ThreadPool helper_pool("helper_pool", 1);
+  ASSERT_TRUE(helper_pool
+                  .Schedule([&stage1]() {
+                    absl::SleepFor(absl::Milliseconds(50));
+                    stage1.AllowTaskFinish();
+                  })
+                  .ok());
+
+  EXPECT_TRUE(scheduler.Stop(absl::Seconds(5)).ok());
+  // By the time Stop() returns, the in-flight stage task must have completed.
+  EXPECT_TRUE(stage1.IsTaskFinished());
+}
+
+class FailingOutOfRangeIntermediateStage
+    : public SingleThreadedStageWithDeque<int> {
+ public:
+  explicit FailingOutOfRangeIntermediateStage(Stage<int>* input_stage)
+      : input_stage_(*input_stage) {}
+
+ protected:
+  bool NeedScheduleInternal() const override {
+    return input_stage_.HasOutput();
+  }
+
+  absl::Status ScheduleInternal() override {
+    absl::Cleanup cleanup = [this] { SetState(State::kIdle); };
+    auto item = input_stage_.GetOutput();
+    if (!item.ok()) {
+      return item.status();
+    }
+    return absl::OutOfRangeError("Intermediate stage index out of bounds");
+  }
+
+ private:
+  Stage<int>& input_stage_;
+};
+
+TEST(AsyncStageSchedulerTest, IntermediateStageOutOfRangeErrorIsForwarded) {
+  TestSourceStage stage1({10, 20});
+  FailingOutOfRangeIntermediateStage stage2(&stage1);
+  TestTransformStage stage3(&stage2);
+
+  ::litert::lm::ThreadPool pool("test_pool", 4);
+  absl::Status final_status;
+  absl::Notification done;
+
+  std::vector<internal::StageBase*> stages = {&stage1, &stage2, &stage3};
+  AsyncStageScheduler<std::string> scheduler(
+      stages, &stage3, &pool,
+      [&final_status, &done](absl::StatusOr<std::string> res) -> absl::Status {
+        if (!res.ok()) {
+          final_status = res.status();
+          done.Notify();
+          return res.status();
+        }
+        return absl::OkStatus();
+      });
+
+  ASSERT_TRUE(scheduler.Start().ok());
+  done.WaitForNotification();
+
+  EXPECT_TRUE(absl::IsOutOfRange(final_status));
+  EXPECT_EQ(final_status.message(), "Intermediate stage index out of bounds");
+}
+
 }  // namespace
-}  // namespace litert_lm::omni
+}  // namespace litert::omni

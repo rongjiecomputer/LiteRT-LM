@@ -97,7 +97,7 @@ absl::AnyInvocable<void(absl::StatusOr<Message>)> CreatePrintMessageCallback(
       std::cout << message.status().message() << std::endl;
       return;
     }
-    if (message->empty()) {
+    if (IsEndOfTurnMessage(*message)) {
       std::cout << std::endl << std::flush;
       return;
     }
@@ -354,7 +354,7 @@ templates. Here are a few examples:
 
 -   [`google-gemma-3n-e2b-it.jinja`](https://github.com/google-ai-edge/LiteRT-LM/blob/main/runtime/components/testdata/google-gemma-3n-e2b-it.jinja)
 -   [`HuggingFaceTB-SmolLM3-3B.jinja`](https://github.com/google-ai-edge/LiteRT-LM/blob/main/runtime/components/testdata/HuggingFaceTB-SmolLM3-3B.jinja)
--   [`Qwen-Qwen3-0.6B.jinja`](https://github.com/google-ai-edge/LiteRT-LM/blob/main/runtime/components/testdata/Qwen-Qwen3-0.6B.jinja)
+-   [`chat_template.jinja` (Qwen3)](https://github.com/google-ai-edge/LiteRT-LM/blob/main/models/qwen3/chat_template.jinja)
 
 The [Jinja template engine][Jinja] format should strictly match the structure
 expected by the instruction-tuned model. Typically, model releases include the
@@ -455,6 +455,32 @@ with the history up to the previous turn, and once including the current
 message. By comparing these two rendered prompts, it extracts the new portion to
 be sent to the [Session][Session].
 
+The first render sets `add_generation_prompt` to false and the second sets it to
+true. The new portion is the second render with the first render removed from
+its start, so the second render must start with the first. If it does not, the
+message fails with this error, which also contains both renders:
+
+```
+The new rendered template string does not start with the previous rendered template string.
+```
+
+Two prompt template patterns break this:
+
+-   Rendering a message differently once a newer message follows it. For
+    example, the Hugging Face chat templates of Qwen3 and Qwen3.5 render the
+    thinking block only in assistant turns after the last user message, so the
+    latest assistant turn loses its thinking block when the next user message
+    is appended.
+-   Adding text after the last message when `add_generation_prompt` is false,
+    for example in the `{% else %}` branch of `{% if add_generation_prompt %}`.
+
+For a reasoning model, render the thinking block in every assistant turn or in
+none. The
+[Qwen3](https://github.com/google-ai-edge/LiteRT-LM/blob/main/models/qwen3/chat_template.jinja)
+and
+[Qwen3.5](https://github.com/google-ai-edge/LiteRT-LM/blob/main/models/qwen3_5/chat_template.jinja)
+templates in `models/` leave it out of every assistant turn.
+
 ### ConversationConfig
 
 [`ConversationConfig`][ConversationConfig] is used to initialize a
@@ -490,8 +516,17 @@ This function is triggered under the following conditions:
 *   When a new chunk of the [`Message`][Message] is received from the Model.
 *   If an error occurs during LiteRT-LM's message processing.
 *   Upon completion of the LLM's inference, the callback is triggered with an
-    empty [`Message`][Message] (e.g., `Message()`) to signal the end of the
-    response.
+    end-of-turn [`Message`][Message] to signal the end of the response, e.g.
+    `{"role": "assistant", "finish_reason": "stop", "executor_stats": {...}}`.
+    Detect it with `IsEndOfTurnMessage()` and read the executor stats of the
+    turn (e.g. speculative decoding rounds and accepted draft tokens) with
+    `GetExecutorStats()`, both from `runtime/conversation/end_of_turn.h`.
+    `finish_reason` is `stop` (the model finished its response, or the response
+    reached `max_output_tokens`), `max_tokens` (the conversation filled the
+    engine's context window, `max_num_tokens`, which cut the response off) or
+    `appended` (a message appended without a response); treat unknown values as
+    the end of the turn too. `executor_stats` is null when the turn has no
+    stats.
 
 Refer to the [Step 6 asynchronous call](#text-only-content) for an example
 implementation.

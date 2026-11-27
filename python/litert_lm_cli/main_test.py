@@ -14,11 +14,13 @@
 
 """Unit tests for the main litert-lm CLI."""
 
+import contextlib
+import io
 import os
 import unittest.mock
 
 from absl.testing import absltest
-from click.testing import CliRunner
+from click import testing
 from prompt_toolkit import key_binding
 
 import litert_lm
@@ -26,11 +28,18 @@ from litert_lm_cli import common
 from litert_lm_cli import main
 from litert_lm_cli.commands import run as run_cmd
 
+# The weight placement arguments `litert-lm pack` passes to the builder by
+# default; the builder then applies its own defaults.
+_DEFAULT_PACK_WEIGHT_KWARGS = {
+    "weights_in_model_graph": None,
+    "dedupe_shared_weights": None,
+}
+
 
 class MainTest(absltest.TestCase):
 
   def test_help_shorthand(self):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result_help = runner.invoke(main.cli, ["--help"])
     result_h = runner.invoke(main.cli, ["-h"])
     self.assertEqual(result_help.exit_code, 0)
@@ -47,12 +56,33 @@ class MainTest(absltest.TestCase):
       common.cache_dir_value_from_cache_mode("invalid")
 
   def test_subcommand_help_shorthand(self):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result_help = runner.invoke(main.cli, ["list", "--help"])
     result_h = runner.invoke(main.cli, ["list", "-h"])
     self.assertEqual(result_help.exit_code, 0)
     self.assertEqual(result_h.exit_code, 0)
     self.assertEqual(result_help.output, result_h.output)
+
+  @unittest.mock.patch.object(main.sys, "version_info", (3, 10, 0, "final", 0))
+  def test_deprecated_python_banner_on_3_10(self):
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      main._warn_if_deprecated_python()
+    self.assertIn("Python 3.10 and older is deprecated", stderr.getvalue())
+
+  @unittest.mock.patch.object(main.sys, "version_info", (3, 9, 0, "final", 0))
+  def test_deprecated_python_banner_on_3_9(self):
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      main._warn_if_deprecated_python()
+    self.assertIn("Python 3.10 and older is deprecated", stderr.getvalue())
+
+  @unittest.mock.patch.object(main.sys, "version_info", (3, 11, 0, "final", 0))
+  def test_no_deprecated_python_banner_on_3_11(self):
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      main._warn_if_deprecated_python()
+    self.assertEqual(stderr.getvalue(), "")
 
   @unittest.mock.patch(
       "litert_lm_cli.model.Model.from_model_reference"
@@ -67,7 +97,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     # Mocking stdin by providing input to the runner
     result = runner.invoke(
         main.cli, ["run", "my-model"], input="Hello from pipe\n"
@@ -91,7 +121,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     # Mocking stdin by providing input to the runner
     result = runner.invoke(
         main.cli,
@@ -117,13 +147,35 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
-    # No input provided, isatty will be False in CliRunner
+    runner = testing.CliRunner()
+    # No input provided, isatty will be False in testing.CliRunner
     result = runner.invoke(main.cli, ["run", "my-model"])
 
     self.assertEqual(result.exit_code, 0)
     # Should return early and not start the interactive session
     mock_run_interactive.assert_not_called()
+
+  @unittest.mock.patch(
+      "litert_lm_cli.model.Model.from_model_reference"
+  )
+  def test_run_model_not_found(self, mock_from_model_ref):
+    mock_model = unittest.mock.MagicMock()
+    mock_from_model_ref.return_value = mock_model
+    mock_model.exists.return_value = False
+    mock_model.to_str.return_value = "some-org/some-model"
+    mock_model.model_path = "/path/to/some-org--some-model/model.litertlm"
+
+    runner = testing.CliRunner()
+    result = runner.invoke(
+        main.cli, ["run", "some-org/some-model", "--prompt", "hi"]
+    )
+
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn(
+        "Could not find some-org/some-model locally in"
+        " /path/to/some-org--some-model/model.litertlm.",
+        result.output,
+    )
 
   def test_create_keybindings(self):
     kb = run_cmd._create_keybindings()
@@ -148,7 +200,7 @@ class MainTest(absltest.TestCase):
       mock_from_model_ref.return_value = mock_model
       mock_model.exists.return_value = True
 
-      runner = CliRunner()
+      runner = testing.CliRunner()
       result = runner.invoke(
           main.cli,
           [
@@ -190,7 +242,7 @@ class MainTest(absltest.TestCase):
 
     for choice in ["fp32", "fp16", "int16", "int8"]:
       mock_run_interactive.reset_mock()
-      runner = CliRunner()
+      runner = testing.CliRunner()
       result = runner.invoke(
           main.cli,
           [
@@ -211,7 +263,7 @@ class MainTest(absltest.TestCase):
       )
 
   def test_run_activation_data_type_flag_invalid(self):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -240,7 +292,7 @@ class MainTest(absltest.TestCase):
 
     for choice in ["fp32", "fp16", "int16", "int8"]:
       mock_run_benchmark.reset_mock()
-      runner = CliRunner()
+      runner = testing.CliRunner()
       result = runner.invoke(
           main.cli,
           [
@@ -259,7 +311,7 @@ class MainTest(absltest.TestCase):
       )
 
   def test_benchmark_activation_data_type_flag_invalid(self):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -270,6 +322,191 @@ class MainTest(absltest.TestCase):
     )
     self.assertNotEqual(result.exit_code, 0)
     self.assertIn("Invalid value for '--activation-data-type'", result.output)
+
+  def _setup_mock_model(self, *, is_gpu_artisan: bool = True) -> None:
+    mock_from_model_ref = self.enter_context(
+        unittest.mock.patch.object(
+            run_cmd.model.Model, "from_model_reference", autospec=True
+        )
+    )
+    mock_model = unittest.mock.create_autospec(
+        run_cmd.model.Model,
+        instance=True,
+        model_id="my-model",
+        model_path="/path/to/my-model/model.litertlm",
+    )
+    mock_model.exists.return_value = True
+    mock_from_model_ref.return_value = mock_model
+    self.enter_context(
+        unittest.mock.patch.object(
+            run_cmd.model,
+            "is_gpu_artisan_model",
+            autospec=True,
+            return_value=is_gpu_artisan,
+        )
+    )
+    self.addCleanup(common.config._clear_cache)  # pylint: disable=protected-access
+
+  def test_run_gpu_artisan_flags_and_config_forwarding(self):
+    self._setup_mock_model(is_gpu_artisan=True)
+    mock_engine_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Engine", autospec=True)
+    )
+    mock_engine = mock_engine_cls.return_value
+    mock_engine.__enter__.return_value = mock_engine
+
+    cfg_json = (
+        '{"models": {"my-model": {"head_chunked_attention_mib": 512,'
+        ' "kv_cache_type": "INT8"}}}'
+    )
+    runner = testing.CliRunner()
+    with runner.isolated_filesystem():
+      with open("cfg.json", "w", encoding="utf-8") as f:
+        f.write(cfg_json)
+
+      for extra_flags, expected_mib, expected_kv_cache_type in (
+          ([], 512, litert_lm.KvCacheType.INT8),
+          (
+              ["--head-chunked-attention-mib=0", "--kv-cache-type=DEFAULT"],
+              0,
+              litert_lm.KvCacheType.DEFAULT,
+          ),
+      ):
+        with self.subTest(extra_flags=extra_flags):
+          mock_engine_cls.reset_mock()
+          common.config._clear_cache()  # pylint: disable=protected-access
+          args = [
+              "run",
+              "my-model",
+              "--config=cfg.json",
+              "--backend=gpu",
+              "--prompt=hi",
+              *extra_flags,
+          ]
+          result = runner.invoke(main.cli, args)
+          self.assertEqual(result.exit_code, 0, result.output)
+          self.assertNotIn(
+              "INT8 KV cache is not supported for this model", result.output
+          )
+          mock_engine_cls.assert_called_once()
+          engine_kwargs = mock_engine_cls.call_args.kwargs
+          self.assertEqual(
+              engine_kwargs["head_chunked_attention_mib"], expected_mib
+          )
+          self.assertEqual(
+              engine_kwargs["kv_cache_type"], expected_kv_cache_type
+          )
+
+  def test_benchmark_gpu_artisan_flags_and_config_forwarding(self):
+    self._setup_mock_model(is_gpu_artisan=True)
+    mock_benchmark_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Benchmark", autospec=True)
+    )
+    mock_benchmark = mock_benchmark_cls.return_value
+    mock_benchmark.__enter__.return_value = mock_benchmark
+    mock_benchmark.run.return_value = litert_lm.interfaces.BenchmarkInfo(
+        init_time_in_second=0.1,
+        time_to_first_token_in_second=0.05,
+        last_prefill_token_count=10,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=10,
+        last_decode_tokens_per_second=50.0,
+    )
+
+    cfg_json = (
+        '{"models": {"my-model": {"head_chunked_attention_mib": 256,'
+        ' "kv_cache_type": "INT8"}}}'
+    )
+    runner = testing.CliRunner()
+    with runner.isolated_filesystem():
+      with open("cfg.json", "w", encoding="utf-8") as f:
+        f.write(cfg_json)
+
+      for extra_flags, expected_mib, expected_kv_cache_type in (
+          ([], 256, litert_lm.KvCacheType.INT8),
+          (
+              [
+                  "--head-chunked-attention-mib=-1",
+                  "--kv-cache-type=default",
+              ],
+              -1,
+              litert_lm.KvCacheType.DEFAULT,
+          ),
+      ):
+        with self.subTest(extra_flags=extra_flags):
+          mock_benchmark_cls.reset_mock()
+          common.config._clear_cache()  # pylint: disable=protected-access
+          args = [
+              "benchmark",
+              "my-model",
+              "--config=cfg.json",
+              "--backend=gpu",
+              "--skip-warmup",
+              *extra_flags,
+          ]
+          result = runner.invoke(main.cli, args)
+          self.assertEqual(result.exit_code, 0, result.output)
+          self.assertNotIn(
+              "INT8 KV cache is not supported for this model", result.output
+          )
+          mock_benchmark_cls.assert_called_once()
+          benchmark_kwargs = mock_benchmark_cls.call_args.kwargs
+          self.assertEqual(
+              benchmark_kwargs["head_chunked_attention_mib"], expected_mib
+          )
+          self.assertEqual(
+              benchmark_kwargs["kv_cache_type"], expected_kv_cache_type
+          )
+
+  def test_kv_cache_type_int8_warns_and_continues_on_non_artisan_model(self):
+    self._setup_mock_model(is_gpu_artisan=False)
+    mock_engine_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Engine", autospec=True)
+    )
+    mock_engine = mock_engine_cls.return_value
+    mock_engine.__enter__.return_value = mock_engine
+
+    runner = testing.CliRunner()
+    result = runner.invoke(
+        main.cli,
+        [
+            "run",
+            "my-model",
+            "--backend=gpu",
+            "--kv-cache-type=INT8",
+            "--prompt=hi",
+        ],
+    )
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertIn(
+        "Warning: INT8 KV cache is not supported for this model; continuing"
+        " with default KV cache.",
+        result.output,
+    )
+    mock_engine_cls.assert_called_once()
+    self.assertEqual(
+        mock_engine_cls.call_args.kwargs["kv_cache_type"],
+        litert_lm.KvCacheType.DEFAULT,
+    )
+
+  def test_gpu_artisan_flags_invalid_values(self):
+    runner = testing.CliRunner()
+    for subcmd in ("run", "benchmark"):
+      result_mib = runner.invoke(
+          main.cli,
+          [subcmd, "my-model", "--head-chunked-attention-mib", "not_an_int"],
+      )
+      self.assertNotEqual(result_mib.exit_code, 0)
+      self.assertIn(
+          "Invalid value for '--head-chunked-attention-mib'", result_mib.output
+      )
+
+      result_kv = runner.invoke(
+          main.cli,
+          [subcmd, "my-model", "--kv-cache-type=maybe"],
+      )
+      self.assertNotEqual(result_kv.exit_code, 0)
+      self.assertIn("Invalid value for '--kv-cache-type'", result_kv.output)
 
   def test_run_thinking_budget_flag(self):
     with unittest.mock.patch(
@@ -283,7 +520,7 @@ class MainTest(absltest.TestCase):
       mock_from_model_ref.return_value = mock_model
       mock_model.exists.return_value = True
 
-      runner = CliRunner()
+      runner = testing.CliRunner()
       result = runner.invoke(
           main.cli,
           [
@@ -302,7 +539,7 @@ class MainTest(absltest.TestCase):
       self.assertEqual(kwargs["thinking_budget"], 10)
 
   def test_run_no_template_flag(self):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     # Test that --no-template is a valid option for the run command.
     # We use --help to avoid actually running the model.
     result = runner.invoke(main.cli, ["run", "--help"])
@@ -322,7 +559,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -356,7 +593,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -389,7 +626,7 @@ class MainTest(absltest.TestCase):
     # Mock expanduser to return the path as is, or a fake expanded path
     mock_expanduser.side_effect = lambda x: x.replace("~", "/home/user")
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       # We need to make sure the "expanded" path exists for the check in main.py
       # Since we are in an isolated filesystem, we'll just use simple names
@@ -441,7 +678,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -475,7 +712,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -509,7 +746,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -541,7 +778,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -571,7 +808,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         [
@@ -605,7 +842,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("tmpl.jinja", "w") as f:
         f.write("custom tmpl")
@@ -642,7 +879,7 @@ class MainTest(absltest.TestCase):
     mock_from_model_ref.return_value = mock_model
     mock_model.exists.return_value = True
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("tmpl.jinja", "w") as f:
         f.write("my jinja template")
@@ -685,7 +922,7 @@ class MainTest(absltest.TestCase):
     mock_stat_result.st_mtime = 1741212053  # 2026-03-05 17:00:53
     mock_stat.return_value = mock_stat_result
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(main.cli, ["list"])
 
     self.assertEqual(result.exit_code, 0)
@@ -695,7 +932,7 @@ class MainTest(absltest.TestCase):
     self.assertNotIn("Unknown", result.output)
 
   def test_run_invalid_cpu_thread_count(self):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     result = runner.invoke(
         main.cli,
         ["run", "my-model", "--cpu-thread-count", "0"],
@@ -721,7 +958,7 @@ class MainTest(absltest.TestCase):
     mock_model.model_path = "/path/to/my-model/model.litertlm"
     mock_builder_unpack.return_value = "/path/to/unpacked/model.toml"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       result = runner.invoke(
           main.cli, ["unpack", "my-model", "--output-dir", "unpacked"]
@@ -746,7 +983,7 @@ class MainTest(absltest.TestCase):
     mock_model.model_path = "/path/to/my-model/model.litertlm"
     mock_builder_unpack.return_value = "/path/to/unpacked/model.toml"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       result = runner.invoke(
           main.cli,
@@ -780,7 +1017,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("existing_file", "w") as f:
         f.write("dummy")
@@ -809,7 +1046,7 @@ class MainTest(absltest.TestCase):
     mock_model.model_path = "/path/to/my-model/model.litertlm"
     mock_builder_unpack.return_value = "my-model.litertlm.unpacked/model.toml"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       # Create a dummy source file to simulate unpacking a local .litertlm file
       with open("my-model.litertlm", "w") as f:
@@ -834,7 +1071,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("my-model", "w") as f:
         f.write("existing file")
@@ -863,7 +1100,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       os.makedirs("sub/dir", exist_ok=True)
       with open("sub/dir/model.litertlm", "w") as f:
@@ -888,7 +1125,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       result = runner.invoke(main.cli, ["unpack", "my-model"])
       self.assertEqual(result.exit_code, 0)
@@ -913,7 +1150,7 @@ class MainTest(absltest.TestCase):
     mock_model.model_path = "/path/to/my-model/model.litertlm"
     mock_builder_unpack.return_value = "/path/to/unpacked/model.toml"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       result = runner.invoke(
           main.cli, ["unpack", "my-model", "--output-dir", "~/unpacked"]
@@ -928,7 +1165,7 @@ class MainTest(absltest.TestCase):
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -939,13 +1176,18 @@ class MainTest(absltest.TestCase):
       self.assertEqual(result.exit_code, 0)
       expected_config = os.path.join(".", "model.toml")
       expected_out = os.path.abspath("out.litertlm")
-      mock_builder_pack.assert_called_once_with(expected_config, expected_out)
+      mock_builder_pack.assert_called_once_with(
+          expected_config,
+          expected_out,
+          jinja_prompt_template_path=None,
+          **_DEFAULT_PACK_WEIGHT_KWARGS,
+      )
 
   @unittest.mock.patch(
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_with_chat_template(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -970,13 +1212,14 @@ class MainTest(absltest.TestCase):
           expected_config,
           expected_out,
           jinja_prompt_template_path=expected_jinja,
+          **_DEFAULT_PACK_WEIGHT_KWARGS,
       )
 
   @unittest.mock.patch(
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_default_output(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -984,13 +1227,18 @@ class MainTest(absltest.TestCase):
       self.assertEqual(result.exit_code, 0)
       expected_config = "model.toml"
       expected_out = os.path.abspath("output.litertlm")
-      mock_builder_pack.assert_called_once_with(expected_config, expected_out)
+      mock_builder_pack.assert_called_once_with(
+          expected_config,
+          expected_out,
+          jinja_prompt_template_path=None,
+          **_DEFAULT_PACK_WEIGHT_KWARGS,
+      )
 
   @unittest.mock.patch(
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_directory_fails(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       os.makedirs("my_dir", exist_ok=True)
       result = runner.invoke(main.cli, ["pack", "my_dir"])
@@ -1002,7 +1250,7 @@ class MainTest(absltest.TestCase):
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_default_config_not_found(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       result = runner.invoke(main.cli, ["pack"])
       self.assertEqual(result.exit_code, 2)
@@ -1016,7 +1264,7 @@ class MainTest(absltest.TestCase):
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_with_directory(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       os.makedirs("my-model", exist_ok=True)
       with open("my-model/model.toml", "w") as f:
@@ -1025,13 +1273,18 @@ class MainTest(absltest.TestCase):
       self.assertEqual(result.exit_code, 0)
       expected_config = os.path.join("my-model", "model.toml")
       expected_out = os.path.abspath("my-model.litertlm")
-      mock_builder_pack.assert_called_once_with(expected_config, expected_out)
+      mock_builder_pack.assert_called_once_with(
+          expected_config,
+          expected_out,
+          jinja_prompt_template_path=None,
+          **_DEFAULT_PACK_WEIGHT_KWARGS,
+      )
 
   @unittest.mock.patch(
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_with_current_directory(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       os.makedirs("my-model", exist_ok=True)
       with open("my-model/model.toml", "w") as f:
@@ -1044,7 +1297,12 @@ class MainTest(absltest.TestCase):
         self.assertEqual(result.exit_code, 0)
         expected_config = os.path.join(".", "model.toml")
         expected_out = os.path.abspath(os.path.join("..", "my-model.litertlm"))
-        mock_builder_pack.assert_called_once_with(expected_config, expected_out)
+        mock_builder_pack.assert_called_once_with(
+            expected_config,
+            expected_out,
+            jinja_prompt_template_path=None,
+            **_DEFAULT_PACK_WEIGHT_KWARGS,
+        )
       finally:
         os.chdir(original_cwd)
 
@@ -1052,20 +1310,25 @@ class MainTest(absltest.TestCase):
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_with_config_file_succeeds(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("test-model.toml", "w") as f:
         f.write("dummy")
       result = runner.invoke(main.cli, ["pack", "test-model.toml"])
       self.assertEqual(result.exit_code, 0)
       expected_out = os.path.abspath("output.litertlm")
-      mock_builder_pack.assert_called_once_with("test-model.toml", expected_out)
+      mock_builder_pack.assert_called_once_with(
+          "test-model.toml",
+          expected_out,
+          jinja_prompt_template_path=None,
+          **_DEFAULT_PACK_WEIGHT_KWARGS,
+      )
 
   @unittest.mock.patch(
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_with_non_existent_path_fails(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       result = runner.invoke(main.cli, ["pack", "invalid_path"])
       self.assertEqual(result.exit_code, 2)
@@ -1076,7 +1339,7 @@ class MainTest(absltest.TestCase):
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_command_with_directory_output_fails(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -1095,7 +1358,7 @@ class MainTest(absltest.TestCase):
   def test_pack_command_default_output_conflict_with_directory_fails(
       self, mock_builder_pack
   ):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -1112,7 +1375,7 @@ class MainTest(absltest.TestCase):
       "litert_lm_builder.litertlm_builder.pack"
   )
   def test_pack_existing_output_non_interactive_fails(self, mock_builder_pack):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -1133,7 +1396,7 @@ class MainTest(absltest.TestCase):
   def test_pack_existing_output_with_allow_overwrite_succeeds(
       self, mock_builder_pack
   ):
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -1157,7 +1420,7 @@ class MainTest(absltest.TestCase):
       self, mock_builder_pack, mock_is_interactive
   ):
     del mock_is_interactive  # unused
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -1182,7 +1445,7 @@ class MainTest(absltest.TestCase):
       self, mock_builder_pack, mock_is_interactive
   ):
     del mock_is_interactive  # unused
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("model.toml", "w") as f:
         f.write('[[section]]\nsection_type = "TFLiteModel"')
@@ -1211,7 +1474,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("my-model.litertlm", "w") as f:
         f.write("dummy")
@@ -1237,7 +1500,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("my-model.litertlm", "w") as f:
         f.write("dummy")
@@ -1267,7 +1530,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("my-model.litertlm", "w") as f:
         f.write("dummy")
@@ -1297,7 +1560,7 @@ class MainTest(absltest.TestCase):
     mock_model.exists.return_value = True
     mock_model.model_path = "/path/to/my-model/model.litertlm"
 
-    runner = CliRunner()
+    runner = testing.CliRunner()
     with runner.isolated_filesystem():
       with open("my-model.litertlm", "w") as f:
         f.write("dummy")
@@ -1308,6 +1571,214 @@ class MainTest(absltest.TestCase):
       self.assertEqual(result.exit_code, 0)
       self.assertIn("Aborted.", result.output)
       mock_builder_unpack.assert_not_called()
+
+  def test_registered_commands(self):
+    expected_commands = {
+        "serve",
+        "convert",
+        "list",
+        "import",
+        "describe",
+        "delete",
+        "rename",
+        "benchmark",
+        "run",
+        "pack",
+        "unpack",
+    }
+    self.assertContainsSubset(expected_commands, set(main.cli.commands.keys()))
+
+  def _invoke_pack(self, *flags):
+    """Runs `litert-lm pack` on a placeholder TOML file and returns the result."""
+    runner = testing.CliRunner()
+    with runner.isolated_filesystem():
+      with open("model.toml", "w") as f:
+        f.write("")
+      result = runner.invoke(
+          main.cli, ["pack", "model.toml", "--output", "out.litertlm", *flags]
+      )
+      self.assertEqual(result.exit_code, 0, result.output)
+      return result
+
+  @unittest.mock.patch(
+      "litert_lm_builder.litertlm_builder.pack"
+  )
+  def test_pack_command_default_weight_placement(self, mock_builder_pack):
+    self._invoke_pack()
+
+    mock_builder_pack.assert_called_once_with(
+        "model.toml",
+        unittest.mock.ANY,
+        jinja_prompt_template_path=None,
+        **_DEFAULT_PACK_WEIGHT_KWARGS,
+    )
+
+  def test_pack_command_forwards_weight_placement(self):
+    for flags, expected in [
+        (("--weights-in-model-graph=false",), (False, None)),
+        (("--weights-in-model-graph",), (True, None)),
+        (
+            ("--weights-in-model-graph=false", "--dedupe-shared-weights=false"),
+            (False, False),
+        ),
+        (("--dedupe-shared-weights",), (None, True)),
+    ]:
+      with self.subTest(flags=flags), unittest.mock.patch(
+          "litert_lm_builder.litertlm_builder.pack"
+      ) as mock_builder_pack:
+        self._invoke_pack(*flags)
+
+        _, kwargs = mock_builder_pack.call_args
+        self.assertEqual(
+            (kwargs["weights_in_model_graph"], kwargs["dedupe_shared_weights"]),
+            expected,
+        )
+
+  def test_pack_command_dedupe_requires_weights_outside_model_graph(self):
+    runner = testing.CliRunner()
+    with runner.isolated_filesystem():
+      with open("model.toml", "w") as f:
+        f.write("")
+      result = runner.invoke(
+          main.cli,
+          [
+              "pack",
+              "model.toml",
+              "--output",
+              "out.litertlm",
+              "--weights-in-model-graph",
+              "--dedupe-shared-weights",
+          ],
+      )
+
+    self.assertIn("weights_in_model_graph=False", result.output)
+
+  def test_benchmark_rejects_speculative_decoding_with_fixed_tokens(self):
+    self._setup_mock_model()
+    mock_benchmark_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Benchmark", autospec=True)
+    )
+    runner = testing.CliRunner()
+    for extra_args in (
+        ["--speculative-decoding", "on"],
+        ["--speculative-decoding", "adaptive"],
+        ["--speculative-decoding", "on", "-p", "16", "-d", "0"],
+        ["--speculative-decoding", "on", "-p", "0", "-d", "128"],
+        ["--speculative-decoding", "true", "-p", "16", "-d", "128"],
+    ):
+      with self.subTest(extra_args=extra_args):
+        result = runner.invoke(main.cli, ["benchmark", "my-model", *extra_args])
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("-p 0 -d 0 --prompt", result.output)
+        mock_benchmark_cls.assert_not_called()
+
+  def test_benchmark_rejects_config_speculative_decoding_with_fixed_tokens(
+      self,
+  ):
+    self._setup_mock_model()
+    mock_benchmark_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Benchmark", autospec=True)
+    )
+    runner = testing.CliRunner()
+    with runner.isolated_filesystem():
+      with open("cfg.json", "w", encoding="utf-8") as f:
+        f.write('{"models": {"my-model": {"speculative_decoding": "on"}}}')
+      common.config._clear_cache()  # pylint: disable=protected-access
+      result = runner.invoke(
+          main.cli, ["benchmark", "my-model", "--config=cfg.json"]
+      )
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn("-p 0 -d 0 --prompt", result.output)
+    mock_benchmark_cls.assert_not_called()
+
+  def test_benchmark_allows_speculative_decoding_with_real_prompt(self):
+    self._setup_mock_model()
+    mock_benchmark_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Benchmark", autospec=True)
+    )
+    mock_benchmark = mock_benchmark_cls.return_value
+    mock_benchmark.__enter__.return_value = mock_benchmark
+    mock_benchmark.run.return_value = litert_lm.interfaces.BenchmarkInfo(
+        init_time_in_second=0.1,
+        time_to_first_token_in_second=0.05,
+        last_prefill_token_count=10,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=20,
+        last_decode_tokens_per_second=50.0,
+    )
+
+    runner = testing.CliRunner()
+    result = runner.invoke(
+        main.cli,
+        [
+            "benchmark",
+            "my-model",
+            "--speculative-decoding",
+            "on",
+            "-p",
+            "0",
+            "-d",
+            "0",
+            "--prompt",
+            "Write merge sort in Python",
+            "--skip-warmup",
+        ],
+    )
+    self.assertEqual(result.exit_code, 0, result.output)
+    mock_benchmark_cls.assert_called_once()
+    kwargs = mock_benchmark_cls.call_args.kwargs
+    self.assertEqual(kwargs["prefill_tokens"], 0)
+    self.assertEqual(kwargs["decode_tokens"], 0)
+    self.assertEqual(kwargs["prompt"], "Write merge sort in Python")
+    self.assertEqual(
+        kwargs["speculative_decoding_config"],
+        litert_lm.SpeculativeDecodingConfig(
+            mode=litert_lm.SpeculativeDecodingMode.ON
+        ),
+    )
+
+  def test_benchmark_allows_speculative_decoding_off_with_fixed_tokens(self):
+    self._setup_mock_model()
+    mock_benchmark_cls = self.enter_context(
+        unittest.mock.patch.object(litert_lm, "Benchmark", autospec=True)
+    )
+    mock_benchmark = mock_benchmark_cls.return_value
+    mock_benchmark.__enter__.return_value = mock_benchmark
+    mock_benchmark.run.return_value = litert_lm.interfaces.BenchmarkInfo(
+        init_time_in_second=0.1,
+        time_to_first_token_in_second=0.05,
+        last_prefill_token_count=16,
+        last_prefill_tokens_per_second=100.0,
+        last_decode_token_count=128,
+        last_decode_tokens_per_second=50.0,
+    )
+
+    runner = testing.CliRunner()
+    result = runner.invoke(
+        main.cli,
+        [
+            "benchmark",
+            "my-model",
+            "--speculative-decoding",
+            "off",
+            "-p",
+            "16",
+            "-d",
+            "128",
+            "--skip-warmup",
+        ],
+    )
+    self.assertEqual(result.exit_code, 0, result.output)
+    mock_benchmark_cls.assert_called_once()
+
+  def test_benchmark_rejects_prompt_with_android(self):
+    runner = testing.CliRunner()
+    result = runner.invoke(
+        main.cli,
+        ["benchmark", "my-model", "--android", "--prompt", "hello"],
+    )
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn("--prompt is not supported with --android", result.output)
 
 
 if __name__ == "__main__":

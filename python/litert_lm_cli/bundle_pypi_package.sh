@@ -27,66 +27,169 @@ BAZEL_BIN=$(bazelisk info bazel-bin)
 WHEEL_DIR="${BAZEL_BIN}/python/litert_lm_cli"
 rm -rf "${WHEEL_DIR}"
 
-# Determine which API wheels to fetch from GCS based on the release mode
-API_WHEELS_GCS_DIR="gs://litert-lm-api/macos/nightly_wheels"
-API_PREFIX="litert_lm_api_nightly"
+# Determine version early
+LITERT_LM_VERSION=$(grep "^VERSION =" version.bzl | cut -d'"' -f2)
+TODAY_DATE=$(TZ='America/Los_Angeles' date +%Y%m%d)
+
+# Determine the build/release mode
+IS_STABLE_RELEASE=false
 if [[ "${PUBLISH_STABLE_RELEASE}" == "1" ]]; then
-  API_WHEELS_GCS_DIR="gs://litert-lm-api/macos/stable_wheels"
-  API_PREFIX="litert_lm_api"
+  IS_STABLE_RELEASE=true
 fi
+
+IS_STAGE_RELEASE=false
+if [[ "${STAGE_ARTIFACTS_WITH_INTERNAL_SYMBOLS}" == "1" && "${KOKORO_JOB_TYPE:-}" == "RELEASE" ]]; then
+  IS_STAGE_RELEASE=true
+fi
+
+IS_NIGHTLY_RELEASE=false
+if [[ "${PUBLISH_NIGHTLY}" == "1" ]]; then
+  IS_NIGHTLY_RELEASE=true
+fi
+
+# Set configurations based on mode
+# Staging release should behave exactly like stable release (no fallback, stable wheels),
+# but it won't be uploaded to PyPI (handled in build.sh).
+# All LiteRT-LM wheels (API for every platform, CLI, and Builder) are stored in
+# one folder per build:
+#   nightly: gs://litert-lm-python/nightly_wheels/<YYYYMMDD>/
+#   stable:  gs://litert-lm-python/stable_wheels/<VERSION>/
+if [[ "${IS_STABLE_RELEASE}" == "true" || "${IS_STAGE_RELEASE}" == "true" ]]; then
+  echo "Mode: Stable Release or Staging Release (Strict)"
+  WHEELS_GCS_DIR="gs://litert-lm-python/stable_wheels/${LITERT_LM_VERSION}"
+  API_PREFIX="litert_lm_api"
+  EXPECTED_VERSION="${LITERT_LM_VERSION}"
+  ALLOW_FALLBACK=false
+  EXTRA_BAZEL_ARGS=""
+elif [[ "${IS_NIGHTLY_RELEASE}" == "true" ]]; then
+  echo "Mode: Nightly Release (Strict)"
+  WHEELS_GCS_DIR="gs://litert-lm-python/nightly_wheels/${TODAY_DATE}"
+  API_PREFIX="litert_lm_api_nightly"
+  EXPECTED_VERSION="${LITERT_LM_VERSION}.dev${TODAY_DATE}"
+  ALLOW_FALLBACK=false
+  EXTRA_BAZEL_ARGS="--define=DEV_BUILD=1 --define=DEV_VERSION=${TODAY_DATE}"
+else
+  echo "Mode: Presubmit or Local Developer Build (Fallback Allowed)"
+  # Search every nightly date folder so the fallback can pick the latest wheel.
+  WHEELS_GCS_DIR="gs://litert-lm-python/nightly_wheels/*"
+  API_PREFIX="litert_lm_api_nightly"
+  EXPECTED_VERSION="${LITERT_LM_VERSION}.dev${TODAY_DATE}"
+  ALLOW_FALLBACK=true
+  EXTRA_BAZEL_ARGS="--define=DEV_BUILD=1 --define=DEV_VERSION=${TODAY_DATE}"
+fi
+
+# The wheel folders hold the API wheels for every platform next to the CLI and
+# Builder wheels. This CLI build runs on macOS, so only pick up the macOS API
+# wheel.
+API_WHEEL_SUFFIX="macosx*.whl"
 
 API_WHEELS_DIR="${WORKSPACE_ROOT}/api_wheels"
 mkdir -p "${API_WHEELS_DIR}"
-EXTRA_BAZEL_ARGS=""
 
-if [[ "${PUBLISH_STABLE_RELEASE}" == "1" ]]; then
-  echo "Stable release mode: Will build the CLI wheel first and fetch exact matching API wheels."
-else
-  echo "Continuous/Nightly mode: Fetching the latest available API wheels from GCS to sync versions..."
+# Check if wheels were pre-fetched by Kokoro via gfile_resources into KOKORO_GFILE_DIR
+if [[ -n "${KOKORO_GFILE_DIR:-}" ]]; then
+  echo "Checking KOKORO_GFILE_DIR (${KOKORO_GFILE_DIR}) for pre-fetched API wheels..."
+  MATCHED_WHEEL_LIST=$(find "${KOKORO_GFILE_DIR}" -name "${API_PREFIX}-${EXPECTED_VERSION}-*${API_WHEEL_SUFFIX}" 2>/dev/null)
   
-  # Temporarily disable exit-on-error for the ls command
+  if [[ -z "${MATCHED_WHEEL_LIST}" ]]; then
+    if [[ "${ALLOW_FALLBACK}" == "false" ]]; then
+      echo "❌ Expected API wheels (${EXPECTED_VERSION}) not found in KOKORO_GFILE_DIR."
+      exit 1
+    else
+      echo "Expected API wheels (${EXPECTED_VERSION}) not found in KOKORO_GFILE_DIR. Trying fallback..."
+      LATEST_FALLBACK_WHEEL=$(find "${KOKORO_GFILE_DIR}" -name "${API_PREFIX}-*${API_WHEEL_SUFFIX}" 2>/dev/null | sort -V | tail -n 1 || true)
+      if [[ -n "${LATEST_FALLBACK_WHEEL}" ]]; then
+         ACTUAL_VERSION=$(basename "$LATEST_FALLBACK_WHEEL" | cut -d'-' -f2)
+         MATCHED_WHEEL_LIST=$(find "${KOKORO_GFILE_DIR}" -name "${API_PREFIX}-${ACTUAL_VERSION}-*${API_WHEEL_SUFFIX}" 2>/dev/null)
+         EXPECTED_VERSION="${ACTUAL_VERSION}"
+         ACTUAL_DATE=$(echo "$ACTUAL_VERSION" | grep -o 'dev[0-9]*' | sed 's/dev//' || true)
+         if [[ -n "${ACTUAL_DATE}" ]]; then
+           EXTRA_BAZEL_ARGS="--define=DEV_BUILD=1 --define=DEV_VERSION=${ACTUAL_DATE}"
+         fi
+      fi
+    fi
+  fi
+  
+  if [[ -n "${MATCHED_WHEEL_LIST}" ]]; then
+    echo "Copying pre-fetched API wheels..."
+    echo "${MATCHED_WHEEL_LIST}" | while read -r f; do
+      if [[ -n "$f" ]]; then
+        echo "  $(basename "$f")"
+        cp "$f" "${API_WHEELS_DIR}/"
+      fi
+    done
+  fi
+fi
+
+# Fetch from GCS if not found in GFILE_DIR
+if ! ls "${API_WHEELS_DIR}"/*.whl > /dev/null 2>&1; then
+  echo "Fetching API wheels from GCS..."
   set +e
-  LATEST_WHEEL_PATH=$(gsutil ls "${API_WHEELS_GCS_DIR}/${API_PREFIX}-*.whl" | sort | tail -n 1)
+  WHEEL_LIST=$(gcloud storage ls "${WHEELS_GCS_DIR}/${API_PREFIX}-${EXPECTED_VERSION}-*${API_WHEEL_SUFFIX}" 2>/dev/null)
   set -e
   
-  if [[ -n "${LATEST_WHEEL_PATH}" ]]; then
-    # Parse the exact version string (e.g., 0.15.0.dev20260720)
-    LATEST_VERSION=$(basename "$LATEST_WHEEL_PATH" | cut -d'-' -f2)
-    # Extract just the date part (e.g., 20260720). Add || true to prevent set -e crash if dev isn't present
-    LATEST_DATE=$(echo "$LATEST_VERSION" | grep -o 'dev[0-9]*' | sed 's/dev//' || true)
-    
-    echo "Latest available API version in GCS is: ${LATEST_VERSION} (Date: ${LATEST_DATE})"
-    
-    if [[ -n "${LATEST_DATE}" ]]; then
-      # Override the DEV_VERSION in Bazel so the CLI wheel's requires.txt matches the available API wheel
-      EXTRA_BAZEL_ARGS="--define=DEV_VERSION=${LATEST_DATE}"
+  if [[ -z "${WHEEL_LIST}" ]]; then
+    if [[ "${ALLOW_FALLBACK}" == "false" ]]; then
+      echo "❌ Expected API wheels (${EXPECTED_VERSION}) not found in GCS."
+      exit 1
+    else
+      echo "Expected API wheels (${EXPECTED_VERSION}) not found in GCS. Trying fallback..."
+      set +e
+      LATEST_FALLBACK_PATH=$(gcloud storage ls --sort-by="~updated" --limit=1 "${WHEELS_GCS_DIR}/${API_PREFIX}-*${API_WHEEL_SUFFIX}" 2>/dev/null | head -n 1 || true)
+      set -e
+      if [[ -n "${LATEST_FALLBACK_PATH}" ]]; then
+        ACTUAL_VERSION=$(basename "$LATEST_FALLBACK_PATH" | cut -d'-' -f2)
+        set +e
+        WHEEL_LIST=$(gcloud storage ls "${WHEELS_GCS_DIR}/${API_PREFIX}-${ACTUAL_VERSION}-*${API_WHEEL_SUFFIX}" 2>/dev/null)
+        set -e
+        EXPECTED_VERSION="${ACTUAL_VERSION}"
+        ACTUAL_DATE=$(echo "$ACTUAL_VERSION" | grep -o 'dev[0-9]*' | sed 's/dev//' || true)
+        if [[ -n "${ACTUAL_DATE}" ]]; then
+          EXTRA_BAZEL_ARGS="--define=DEV_BUILD=1 --define=DEV_VERSION=${ACTUAL_DATE}"
+        fi
+      fi
     fi
+  fi
+  
+  if [[ -n "${WHEEL_LIST}" ]]; then
+    echo "Downloading API wheels..."
+    gcloud storage cp "${WHEELS_GCS_DIR}/${API_PREFIX}-${EXPECTED_VERSION}-*${API_WHEEL_SUFFIX}" "${API_WHEELS_DIR}/"
   else
-    echo "⚠️ Failed to find any API wheels in GCS! Proceeding with default version."
+    echo "❌ Failed to find any matching API wheels in GCS!"
+    exit 1
+  fi
+fi
+
+# Fetch same version builder wheel (from KOKORO_GFILE_DIR or GCS)
+if [[ -n "${KOKORO_GFILE_DIR:-}" ]]; then
+  echo "Checking KOKORO_GFILE_DIR (${KOKORO_GFILE_DIR}) for pre-fetched Builder wheels..."
+  find "${KOKORO_GFILE_DIR}" -name "*litert_lm_builder*${EXPECTED_VERSION}*.whl" -exec cp {} "${API_WHEELS_DIR}/" \; 2>/dev/null || true
+fi
+
+if ! ls "${API_WHEELS_DIR}"/*litert_lm_builder*.whl > /dev/null 2>&1; then
+  echo "Fetching matching Builder wheel from GCS..."
+  gcloud storage cp "${WHEELS_GCS_DIR}/*litert_lm_builder*${EXPECTED_VERSION}*.whl" "${API_WHEELS_DIR}/" 2>/dev/null || true
+fi
+
+# If exact version was not found in fallback/continuous/presubmit mode, fetch latest available builder wheel
+if [[ "${ALLOW_FALLBACK}" == "true" ]] && ! ls "${API_WHEELS_DIR}"/*litert_lm_builder*.whl > /dev/null 2>&1; then
+  echo "Trying fallback for Builder wheel..."
+  if [[ -n "${KOKORO_GFILE_DIR:-}" ]]; then
+    LATEST_BUILDER=$(find "${KOKORO_GFILE_DIR}" -name "*litert_lm_builder*.whl" 2>/dev/null | sort -V | tail -n 1 || true)
+    if [[ -n "${LATEST_BUILDER}" ]]; then
+      cp "${LATEST_BUILDER}" "${API_WHEELS_DIR}/"
+    fi
+  fi
+  if ! ls "${API_WHEELS_DIR}"/*litert_lm_builder*.whl > /dev/null 2>&1; then
+    LATEST_BUILDER_GCS=$(gcloud storage ls --sort-by="~updated" --limit=1 "${WHEELS_GCS_DIR}/*litert_lm_builder*.whl" 2>/dev/null | head -n 1 || true)
+    if [[ -n "${LATEST_BUILDER_GCS}" ]]; then
+      gcloud storage cp "${LATEST_BUILDER_GCS}" "${API_WHEELS_DIR}/" 2>/dev/null || true
+    fi
   fi
 fi
 
 echo "Building wheel using Bazelisk..."
 bazelisk build //python/litert_lm_cli:wheel "$@" ${EXTRA_BAZEL_ARGS}
-
-# 1. Read the EXACT version string from the freshly built CLI wheel!
-CLI_WHEEL_PATH=$(ls "${WHEEL_DIR}"/*.whl 2>/dev/null | head -n 1 || true)
-CLI_VERSION=$(basename "${CLI_WHEEL_PATH}" | cut -d'-' -f2 || true)
-
-if [[ -z "${CLI_VERSION}" ]]; then
-  echo "❌ Failed to parse CLI version from wheel: ${CLI_WHEEL_PATH}"
-  exit 1
-fi
-echo "Detected CLI Version: ${CLI_VERSION}"
-
-# 3. Download the exact matching API wheels
-echo "Downloading API wheels for version ${CLI_VERSION}..."
-gsutil cp "${API_WHEELS_GCS_DIR}/${API_PREFIX}-${CLI_VERSION}*.whl" "${API_WHEELS_DIR}/" || true
-
-if ! ls "${API_WHEELS_DIR}"/*.whl > /dev/null 2>&1; then
-  echo "❌ Failed to find matching API wheels in GCS for version ${CLI_VERSION}!"
-  exit 1
-fi
 
 TEST_VENV="${WORKSPACE_ROOT}/python/litert_lm_cli/test_venv"
 
@@ -108,13 +211,20 @@ for PY_VER in "3.10" "3.11" "3.12" "3.13" "3.14"; do
     PY_EXE="python3"
   fi
 
-  echo "Installing the freshly built CLI wheel and the GCS API wheels..."
+  echo "Installing the freshly built CLI wheel and the GCS API/Builder wheels..."
   uv pip install --index-url https://pypi.org/simple --find-links "${API_WHEELS_DIR}" "${WHEEL_DIR}"/*.whl
 
   cd "${TEST_VENV}"
 
-  # Run E2E CLI tests
-  bash "${WORKSPACE_ROOT}/python/litert_lm_cli/e2e_tests/cli_tests.sh"
+  # Run CLI tests.
+  # Python 3.10 is deprecated (upstream EOL 2026-10-01) and will be dropped in
+  # the next release; its verification result is informational and non-blocking.
+  if [[ "${PY_VER}" == "3.10" ]]; then
+    bash "${WORKSPACE_ROOT}/python/litert_lm_cli/cli_tests.sh" || \
+      echo "⚠️ Verification failed on deprecated Python ${PY_VER} (non-blocking)."
+  else
+    bash "${WORKSPACE_ROOT}/python/litert_lm_cli/cli_tests.sh"
+  fi
 
   cd "${WORKSPACE_ROOT}"
   deactivate

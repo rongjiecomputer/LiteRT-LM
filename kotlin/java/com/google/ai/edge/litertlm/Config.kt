@@ -116,9 +116,7 @@ constructor(val noRepeatNgramSize: Int? = null, val windowSize: Int? = null) {
  * @property suppressTokens A list of token IDs to suppress. Banned tokens will have their logit set
  *   to -inf.
  */
-data class SuppressTokensConfig(val suppressTokens: Collection<Int>) {
-  internal fun getSuppressTokensArray(): IntArray = suppressTokens.toIntArray()
-}
+data class SuppressTokensConfig(val suppressTokens: Collection<Int>)
 
 /**
  * Configuration for thinking/reasoning generation.
@@ -163,6 +161,23 @@ sealed class Backend(val name: String) {
 }
 
 /**
+ * Supported activation data types for inference.
+ *
+ * Note: Support depends on the specific model architecture and target backend/delegate. Most models
+ * support [FLOAT16] and [FLOAT32] (when not overriding, GPU backends typically default to [FLOAT16]
+ * to optimize throughput and memory bandwidth, while CPU backends typically default to [FLOAT32]).
+ * Setting an activation data type not supported by the model or backend (e.g., [INT8] on a standard
+ * float model) will cause [Engine.initialize] to fail with an exception (e.g., tensor type mismatch
+ * or unsupported sampler).
+ */
+enum class ActivationDataType(val value: Int) {
+  FLOAT32(0),
+  FLOAT16(1),
+  INT16(2),
+  INT8(3),
+}
+
+/**
  * Configuration for the LiteRT-LM engine.
  *
  * @property modelPath The file path to the LiteRT-LM model.
@@ -178,8 +193,21 @@ sealed class Backend(val name: String) {
  * @property cacheDir The directory for placing cache files. It should be a directory with write
  *   access. If not set, it uses the directory of the [modelPath]. Set to ":nocache" to disable
  *   caching at all.
+ * @property activationDataType Optional activation data type override for inference (e.g., FLOAT32,
+ *   FLOAT16). When `null`, use the default value from the model or the engine (typically [FLOAT16]
+ *   for GPU backends and [FLOAT32] for CPU backends). Note: If the specified activation data type
+ *   is not supported by the model or backend, [Engine.initialize] will fail with an exception at
+ *   initialization time.
+ * @property speculativeDecodingConfig The default speculative decoding (e.g. MTP) configuration of
+ *   the engine's conversations and sessions; each of them can override any field with its own
+ *   `speculativeDecodingConfig`. Fields left `null` use the runtime defaults (mode
+ *   [SpeculativeDecodingMode.OFF]). [SpeculativeDecodingMode.ON] and
+ *   [SpeculativeDecodingMode.ADAPTIVE] load the drafter when the engine is initialized. If set, it
+ *   takes precedence over the deprecated [ExperimentalFlags.enableSpeculativeDecoding].
  */
-data class EngineConfig(
+data class EngineConfig
+@JvmOverloads
+constructor(
   val modelPath: String,
   val backend: Backend = Backend.CPU(),
   val visionBackend: Backend? = null,
@@ -187,6 +215,8 @@ data class EngineConfig(
   val maxNumTokens: Int? = null,
   val maxNumImages: Int? = null,
   val cacheDir: String? = null,
+  val activationDataType: ActivationDataType? = null,
+  val speculativeDecodingConfig: SpeculativeDecodingConfig? = null,
 ) {
   init {
     require(maxNumTokens == null || maxNumTokens > 0) {
@@ -219,11 +249,28 @@ data class EngineConfig(
  * @property prefillPrefaceOnInit Whether to prefill the preface on initialization. Defaults to
  *   false. Note that this will make createConversation() take longer to finish, so you may want to
  *   call it in a background thread.
- * @property maxOutputToken The maximum number of output tokens per decode step. When `null`, use
- *   the default value from the model or the engine.
+ * @property maxOutputToken The maximum number of output tokens per decode step. For thinking
+ *   models, both thinking (reasoning) tokens and the final response tokens count towards this
+ *   limit. When `null`, use the default value from the model or the engine.
  * @property thinkingConfig Configuration for thinking/reasoning generation.
  * @property enableResponseFormat Whether to enable response format (constrained decoding). If true,
  *   initializes the constraint provider LLGuidance.
+ * @property enableSpeculativeDecoding Deprecated. Use [speculativeDecodingConfig] instead (`true`
+ *   is mode [SpeculativeDecodingMode.ON]; `false` is mode [SpeculativeDecodingMode.OFF]). Whether
+ *   to enable speculative decoding for this conversation.
+ *     - If `null` (default): Inherits the engine's speculative decoding setting.
+ *     - If `true`: Explicitly enables speculative decoding for this conversation. If the engine was
+ *       initialized without speculative decoding enabled, requesting `true` triggers lazy
+ *       initialization of the speculative decoding drafter (e.g. MTP) on first use.
+ *     - If `false`: Explicitly disables speculative decoding for this conversation even if the
+ *       engine was initialized with speculative decoding enabled.
+ *
+ * @property chatTemplate An optional Jinja chat template string to override the default template
+ *   defined in the model metadata for this conversation. If null, the conversation uses the
+ *   template defined in the model metadata.
+ * @property speculativeDecodingConfig The speculative decoding configuration for this conversation,
+ *   which overrides [EngineConfig.speculativeDecodingConfig]. Fields left `null` inherit the
+ *   engine's values. Its mode takes precedence over the deprecated [enableSpeculativeDecoding].
  */
 data class ConversationConfig
 @JvmOverloads
@@ -240,6 +287,10 @@ constructor(
   val maxOutputToken: Int? = null,
   val thinkingConfig: ThinkingConfig? = null,
   val enableResponseFormat: Boolean = false,
+  @Deprecated("Use speculativeDecodingConfig (mode ON or OFF) instead.")
+  val enableSpeculativeDecoding: Boolean? = null,
+  val chatTemplate: String? = null,
+  val speculativeDecodingConfig: SpeculativeDecodingConfig? = null,
 ) {
   init {
     require(maxOutputToken == null || maxOutputToken > 0) {
@@ -283,8 +334,72 @@ data class LoraConfig(val loraPath: String? = null, val audioLoraPath: String? =
  * @property samplerConfig Configuration for the sampling process. If `null`, then uses the engine's
  *   default values.
  * @property loraConfig Configuration for LoRA weights.
+ * @property enableSpeculativeDecoding Deprecated. Use [speculativeDecodingConfig] instead (`true`
+ *   is mode [SpeculativeDecodingMode.ON]; `false` is mode [SpeculativeDecodingMode.OFF]). Whether
+ *   to enable speculative decoding for this session.
+ *     - If `null` (default): Inherits the engine's speculative decoding setting.
+ *     - If `true`: Explicitly enables speculative decoding for this session. If the engine was
+ *       initialized without speculative decoding enabled, requesting `true` triggers lazy
+ *       initialization of the speculative decoding drafter (e.g. MTP) on first use.
+ *     - If `false`: Explicitly disables speculative decoding for this session even if the engine
+ *       was initialized with speculative decoding enabled.
+ *
+ * @property speculativeDecodingConfig The speculative decoding configuration for this session,
+ *   which overrides [EngineConfig.speculativeDecodingConfig]. Fields left `null` inherit the
+ *   engine's values. Its mode takes precedence over the deprecated [enableSpeculativeDecoding].
  */
-data class SessionConfig(
+data class SessionConfig
+@JvmOverloads
+constructor(
   val samplerConfig: SamplerConfig? = null,
   val loraConfig: LoraConfig? = null,
+  @Deprecated("Use speculativeDecodingConfig (mode ON or OFF) instead.")
+  val enableSpeculativeDecoding: Boolean? = null,
+  val speculativeDecodingConfig: SpeculativeDecodingConfig? = null,
 )
+
+/**
+ * Speculative decoding (e.g. MTP) configuration.
+ *
+ * Set on [EngineConfig] as the default of the engine's conversations and sessions, and on
+ * [ConversationConfig] or [SessionConfig] as an override. Fields left `null` inherit the engine's
+ * values (on the engine: the runtime defaults).
+ *
+ * @property mode How speculative decoding is used. The runtime default is
+ *   [SpeculativeDecodingMode.OFF].
+ * @property lenience The lenience factor c in [0, 1] of the speculative decoding acceptance test.
+ *   **Any c > 0 gives up the quality guarantee of speculative decoding.** With c = 0 (the runtime
+ *   default), speculative decoding is lossless: emitted tokens follow the sampling distribution p,
+ *   the same as without speculative decoding. With c > 0, a drafted token that differs from the
+ *   verifier's sample is still accepted with probability c, so emitted tokens follow (1 - c) * p +
+ *   c * delta(draft) and can differ from what the model itself would produce. Only set c > 0 if
+ *   lower output quality is an acceptable price for speed; c = 1 accepts every drafted token. The
+ *   NPU backend does not support lenience and stays exact.
+ */
+data class SpeculativeDecodingConfig
+@JvmOverloads
+constructor(val mode: SpeculativeDecodingMode? = null, val lenience: Float? = null) {
+  init {
+    require(lenience == null || (lenience >= 0f && lenience <= 1f)) {
+      "lenience must be in [0, 1] or null, but got $lenience."
+    }
+  }
+}
+
+/**
+ * Speculative decoding (e.g. MTP) mode.
+ *
+ * The modes match the values of the `--speculative_decoding` flag of the LiteRT-LM CLI (`off`, `on`
+ * and `adaptive`). The integer [value]s match `LiteRtLmSpeculativeDecodingMode` in the C API.
+ */
+enum class SpeculativeDecodingMode(val value: Int) {
+  /** Never speculate. */
+  OFF(0),
+  /** Speculate on every decode step. */
+  ON(1),
+  /**
+   * Speculate only while it is measured to be faster than plain decoding. Backends that do not
+   * support adaptive speculation speculate on every decode step, like [ON].
+   */
+  ADAPTIVE(2),
+}

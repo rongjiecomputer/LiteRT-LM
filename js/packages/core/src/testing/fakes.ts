@@ -35,47 +35,49 @@ export class ConversationFake implements ChatInterface {
 
   /**
    * Enqueues a message that the fake will return on the next call to
-   * sendMessage or sendMessageStreaming. Can be called multiple times.
+   * sendMessage or sendMessageStreaming. Can be called multiple times. Like
+   * `Conversation`, a stream yields a message with a `finish_reason` as two
+   * elements: the message without it, then the end of the turn.
    */
   queueResponse(message: Message) {
     this.nextResponses.push(message);
   }
 
   private popNextResponse(): Message {
-    if (this.nextResponses.length > 0) {
-      return this.nextResponses.shift()!;
-    }
-    return {role: 'model', content: 'hello from fake'};
+    return this.nextResponses.shift() ??
+        {role: 'assistant', content: 'hello from fake'};
   }
 
-  private appendInput(message: MessageLike|MessageLike[]) {
-    if (Array.isArray(message)) {
-      this.history.push(...message.map(
-          m => typeof m === 'string' ? {role: 'user', content: m} as Message :
-                                       m));
-    } else {
-      this.history.push(
-          typeof message === 'string' ?
-              {role: 'user', content: message} as Message :
-              message);
-    }
+  private appendInput(message: MessageLike) {
+    this.history.push(
+        typeof message === 'string' ?
+            {role: 'user', content: message} as Message :
+            message);
   }
 
-  async sendMessage(message: MessageLike|MessageLike[]): Promise<Message> {
+  async sendMessage(message: MessageLike): Promise<Message> {
     this.appendInput(message);
     const newMessage = this.popNextResponse();
     this.history.push(newMessage);
     return newMessage;
   }
 
-  sendMessageStreaming(message: MessageLike|MessageLike[]):
+  sendMessageStreaming(message: MessageLike):
       ReadableStream<Message> {
     this.appendInput(message);
     return new ReadableStream<Message>({
       start: (controller) => {
-        const newMessage = this.popNextResponse();
+        const {finish_reason, executor_stats, ...newMessage} =
+            this.popNextResponse();
         this.history.push(newMessage);
         controller.enqueue(newMessage);
+        if (finish_reason != null) {
+          controller.enqueue({
+            role: 'assistant',
+            finish_reason,
+            executor_stats: executor_stats ?? null,
+          });
+        }
         controller.close();
       }
     });
@@ -100,6 +102,11 @@ export class ConversationFake implements ChatInterface {
       lastDecodeTokensPerSecond: 0,
       lastDecodeTokenCount: 0,
       timeToFirstTokenInSecond: 0,
+      mtpRounds: 0,
+      mtpDraftedTokens: 0,
+      mtpAcceptedTokens: 0,
+      mtpEmittedTokens: 0,
+      plainDecodeSteps: 0,
     };
   }
 

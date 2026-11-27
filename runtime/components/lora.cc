@@ -14,6 +14,7 @@
 
 #include "runtime/components/lora.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -22,12 +23,14 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/memory/memory.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/str_replace.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -35,7 +38,6 @@
 // sourcing LoRA.
 #include "litert/cc/litert_compiled_model.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
-#include "litert/cc/litert_model.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/util/lora_data.h"
 #include "runtime/util/lora_util.h"
@@ -44,11 +46,6 @@
 namespace litert::lm {
 
 namespace {
-
-// Names of the signature runners, used to get the signature runners from the
-// interpreter.
-// TODO: b/450616365 - Consolidate constant definitions.
-constexpr char kDecodeSignatureRunner[] = "decode";
 
 }  // namespace
 
@@ -68,14 +65,19 @@ absl::Status LoRA::Init() {
       auto input_names,
       compiled_model_.GetSignatureInputNames(signature_name_));
 
-  for (const auto& input_name : input_names) {
-    if (!IsLoRAInputName(input_name)) {
-      continue;
-    }
-    // Create the input buffer for the LoRA tensor.
+  // LoRA inputs of the model that have no matching tensor in the LoRA data.
+  // They are filled with zeros, i.e. the LoRA has no effect on them. Only
+  // collected for the signature the LoRA was created with.
+  std::vector<std::string> unmatched_input_names;
+
+  // Creates a TensorBuffer for `input_name` of `signature` and fills it with
+  // the LoRA weights for that input.
+  auto create_filled_buffer =
+      [&](absl::string_view signature,
+          absl::string_view input_name) -> absl::StatusOr<TensorBuffer> {
     LITERT_ASSIGN_OR_RETURN(
-        litert::TensorBuffer tensor_buffer,
-        compiled_model_.CreateInputBuffer(signature_name_, input_name));
+        TensorBuffer tensor_buffer,
+        compiled_model_.CreateInputBuffer(signature, input_name));
 
     LITERT_ASSIGN_OR_RETURN(auto lock_and_addr,
                             litert::TensorBufferScopedLock::Create(
@@ -97,17 +99,158 @@ absl::Status LoRA::Init() {
     } else {
       // Fill the buffer with zeros if the tensor is not in LoraData.
       std::memset(lock_and_addr.second, 0, tensor_buffer_size);
+      if (signature == signature_name_) {
+        unmatched_input_names.push_back(std::string(input_name));
+      }
     }
+    return tensor_buffer;
+  };
 
-    lora_buffers_[input_name] = std::move(tensor_buffer);
+  // Creates a TensorBuffer for `input_name` of `signature`: the channel range
+  // for `lora_param_tensor`, the LoRA weights otherwise.
+  auto create_buffer =
+      [&](absl::string_view signature,
+          absl::string_view input_name) -> absl::StatusOr<TensorBuffer> {
+    if (input_name != kLoRAParamTensorName) {
+      return create_filled_buffer(signature, input_name);
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        TensorBuffer param_buffer,
+        compiled_model_.CreateInputBuffer(signature, kLoRAParamTensorName));
+    ABSL_RETURN_IF_ERROR(
+        PopulateLoRAParamTensor(compiled_model_, signature, param_buffer));
+    return param_buffer;
+  };
+
+  // Create the buffers for the signature the LoRA was created with. These are
+  // kept in a local map and moved into `lora_buffers_by_signature_` at the end:
+  // inserting other signatures below may rehash `lora_buffers_by_signature_`,
+  // which would invalidate a reference into it.
+  absl::flat_hash_map<std::string, TensorBuffer> primary_buffers;
+  for (const auto& input_name : input_names) {
+    if (!IsLoRABufferInputName(input_name)) {
+      continue;
+    }
+    LITERT_ASSIGN_OR_RETURN(auto buf,
+                            create_buffer(signature_name_, input_name));
+    primary_buffers.insert_or_assign(input_name, std::move(buf));
   }
+
+  // A LoRA that matches none of the model's LoRA inputs has no effect at all,
+  // which is almost certainly a naming mismatch between the LoRA file and the
+  // model (e.g. a LoRA converted for a different model or backend).
+  int num_lora_inputs = 0;
+  for (const auto& input_name : input_names) {
+    if (IsLoRAInputName(input_name)) {
+      ++num_lora_inputs;
+    }
+  }
+  if (num_lora_inputs > 0 &&
+      unmatched_input_names.size() == static_cast<size_t>(num_lora_inputs)) {
+    const std::vector<std::string> lora_tensor_names_in_data =
+        lora_data_->GetAllTensorNames();
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "None of the %d LoRA inputs of signature '%s' has a matching tensor "
+        "in the LoRA data (e.g. model input '%s', LoRA tensor '%s'). Check "
+        "that the LoRA was converted with tensor names for this model.",
+        num_lora_inputs, signature_name_, unmatched_input_names.front(),
+        lora_tensor_names_in_data.empty() ? "<none>"
+                                          : lora_tensor_names_in_data.front()));
+  }
+  if (!unmatched_input_names.empty()) {
+    constexpr int kMaxNamesToLog = 5;
+    ABSL_LOG(WARNING)
+        << unmatched_input_names.size() << " of " << num_lora_inputs
+        << " LoRA inputs of signature '" << signature_name_
+        << "' have no matching tensor in the LoRA data and are filled with "
+           "zeros, e.g. "
+        << absl::StrJoin(absl::MakeConstSpan(unmatched_input_names)
+                             .subspan(0, kMaxNamesToLog),
+                         ", ");
+  }
+
+  // Other signatures may require different buffer types for the same LoRA
+  // input. For example, on GPU a LoRA input that has no consumer in "prefill"
+  // only accepts host memory there, while "decode" uses a GPU buffer. Reuse an
+  // existing buffer when its type is supported, otherwise create one of a
+  // supported type holding the same weights.
+  // LoRA input name -> buffers created for signatures other than the primary.
+  absl::flat_hash_map<std::string, std::vector<TensorBuffer>> extra_buffers;
+  LITERT_ASSIGN_OR_RETURN(auto signature_keys,
+                          compiled_model_.GetSignatureKeys());
+  for (const auto& signature_key : signature_keys) {
+    if (signature_key == signature_name_) {
+      continue;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto signature_input_names,
+        compiled_model_.GetSignatureInputNames(signature_key));
+    absl::flat_hash_map<std::string, TensorBuffer> signature_buffers;
+    bool signature_runnable = true;
+    for (const auto& input_name : signature_input_names) {
+      if (!IsLoRABufferInputName(input_name)) {
+        continue;
+      }
+      auto requirements =
+          compiled_model_.GetInputBufferRequirements(signature_key, input_name);
+      if (!requirements) {
+        // Requirements are unavailable for signatures that are not active in
+        // the compiled model; such signatures cannot be run, so skip them.
+        // GetLoRABuffers() returns NotFound for a skipped signature, so log
+        // why it was skipped.
+        ABSL_LOG(WARNING) << "No LoRA buffers for signature '" << signature_key
+                          << "': buffer requirements of input '" << input_name
+                          << "' are unavailable: "
+                          << requirements.Error().Message();
+        signature_runnable = false;
+        break;
+      }
+      LITERT_ASSIGN_OR_RETURN(auto supported_types,
+                              requirements->SupportedTypes());
+      auto is_supported = [&supported_types](const TensorBuffer& buffer) {
+        auto buffer_type = buffer.BufferType();
+        return buffer_type &&
+               std::find(supported_types.begin(), supported_types.end(),
+                         *buffer_type) != supported_types.end();
+      };
+
+      const TensorBuffer* reusable = nullptr;
+      if (auto it = primary_buffers.find(input_name);
+          it != primary_buffers.end() && is_supported(it->second)) {
+        reusable = &it->second;
+      } else {
+        for (const auto& buffer : extra_buffers[input_name]) {
+          if (is_supported(buffer)) {
+            reusable = &buffer;
+            break;
+          }
+        }
+      }
+      if (reusable == nullptr) {
+        LITERT_ASSIGN_OR_RETURN(auto buffer,
+                                create_buffer(signature_key, input_name));
+        auto& buffers = extra_buffers[input_name];
+        buffers.push_back(std::move(buffer));
+        // Only valid until the next push_back into `buffers`; it is duplicated
+        // right below, before any other buffer is added.
+        reusable = &buffers.back();
+      }
+      LITERT_ASSIGN_OR_RETURN(auto dup, reusable->Duplicate());
+      signature_buffers.insert_or_assign(input_name, std::move(dup));
+    }
+    if (signature_runnable) {
+      lora_buffers_by_signature_[signature_key] = std::move(signature_buffers);
+    }
+  }
+  lora_buffers_by_signature_[signature_name_] = std::move(primary_buffers);
   return absl::OkStatus();
 }
 
 absl::StatusOr<litert::TensorBuffer> LoRA::GetLoRABuffer(
     const std::string& name) const {
-  auto it = lora_buffers_.find(name);
-  if (it == lora_buffers_.end()) {
+  const auto& buffers = lora_buffers_by_signature_.at(signature_name_);
+  auto it = buffers.find(name);
+  if (it == buffers.end()) {
     return absl::NotFoundError("LoRA tensor not found.");
   }
   LITERT_ASSIGN_OR_RETURN(auto duplicated_buffer, it->second.Duplicate());
@@ -116,9 +259,20 @@ absl::StatusOr<litert::TensorBuffer> LoRA::GetLoRABuffer(
 
 absl::StatusOr<absl::flat_hash_map<absl::string_view, litert::TensorBuffer>>
 LoRA::GetLoRABuffers() const {
+  return GetLoRABuffers(signature_name_);
+}
+
+absl::StatusOr<absl::flat_hash_map<absl::string_view, litert::TensorBuffer>>
+LoRA::GetLoRABuffers(absl::string_view signature_name) const {
+  auto signature_it = lora_buffers_by_signature_.find(signature_name);
+  if (signature_it == lora_buffers_by_signature_.end()) {
+    return absl::NotFoundError(
+        absl::StrFormat("No LoRA buffers for signature: %s", signature_name));
+  }
   absl::flat_hash_map<absl::string_view, litert::TensorBuffer> buffers;
-  for (const auto& [name, buffer] : lora_buffers_) {
-    LITERT_ASSIGN_OR_RETURN(buffers[name], buffer.Duplicate());
+  for (const auto& [name, buffer] : signature_it->second) {
+    LITERT_ASSIGN_OR_RETURN(auto dup, buffer.Duplicate());
+    buffers.insert_or_assign(name, std::move(dup));
   }
   return buffers;
 }

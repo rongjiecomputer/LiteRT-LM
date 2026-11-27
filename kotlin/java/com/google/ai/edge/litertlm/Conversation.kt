@@ -35,7 +35,11 @@ import kotlinx.coroutines.flow.callbackFlow
  * // Send a message and get the response.
  * val response = conversation.sendMessage("Hello world")
  *
- * // Send a message async with response chunks as Kotlin Flow.
+ * // How the turn ended, e.g. its finish reason and executor stats.
+ * println(response.finishReason)
+ *
+ * // Send a message async with response chunks as Kotlin Flow. The last message has no content and
+ * // says how the turn ended.
  * conversation.sendMessageAsync("Hello world").collect { print(it) }
  *
  * // Send a message async with response chunks as a callback.
@@ -104,9 +108,14 @@ class Conversation(
    * @param noRepeatNgramConfig Optional configuration for no repeat ngram.
    * @param suppressTokensConfig Optional configuration for suppressing specific tokens.
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
-   *   step.
+   *   step. For thinking models, both thinking (reasoning) tokens and the final response tokens
+   *   count towards this limit.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
-   * @return The model's response message.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
+   * @return The model's response message. Its [Message.finishReason] and [Message.executorStats]
+   *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
    * @throws LiteRtLmJniException if an error occurs during the native call.
@@ -121,6 +130,7 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
   ): Message {
     if (responseFormat != null && !enableResponseFormat) {
       throw IllegalArgumentException(
@@ -135,6 +145,9 @@ class Conversation(
 
     for (i in 0..<RECURRING_TOOL_CALL_LIMIT) {
       val activeResponseFormat = resolveResponseFormat(currentMessageJson, responseFormat)
+      // The tool choice applies to the first message only, to avoid endless recursive tool calls
+      // (e.g. with ToolChoice.Required). For finer control, disable automatic tool calling.
+      val activeToolChoice = if (i == 0) toolChoice else null
       val responseJsonString =
         LiteRtLmJni.nativeSendMessage(
           handle,
@@ -143,19 +156,22 @@ class Conversation(
           visualTokenBudget,
           repetitionPenaltyConfig,
           noRepeatNgramConfig,
-          suppressTokensConfig,
+          suppressTokensConfig?.suppressTokens?.toIntArray(),
           maxOutputToken ?: -1,
           if (i == 0) thinkingConfig else null,
           activeResponseFormat?.type?.value ?: 0,
           activeResponseFormat?.schemaOrPattern,
+          activeToolChoice.toNativeType(),
+          activeToolChoice.toNativeNames(),
         )
+
       val responseJsonObject = JsonParser.parseString(responseJsonString).asJsonObject
 
       if (responseJsonObject.has("tool_calls")) {
         if (!automaticToolCalling) {
           return jsonToMessage(responseJsonObject)
         }
-        currentMessageJson = handleToolCalls(responseJsonObject)
+        currentMessageJson = handleToolCalls(responseJsonObject.getAsJsonArray("tool_calls"))
         // Loop back to send the tool response
       } else if (responseJsonObject.has("content")) {
         return jsonToMessage(responseJsonObject)
@@ -180,9 +196,14 @@ class Conversation(
    * @param noRepeatNgramConfig Optional configuration for no repeat ngram.
    * @param suppressTokensConfig Optional configuration for suppressing specific tokens.
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
-   *   step.
+   *   step. For thinking models, both thinking (reasoning) tokens and the final response tokens
+   *   count towards this limit.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
-   * @return The model's response message.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
+   * @return The model's response message. Its [Message.finishReason] and [Message.executorStats]
+   *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
    * @throws LiteRtLmJniException if an error occurs during the native call.
@@ -197,6 +218,7 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
   ): Message {
     return sendMessage(
       Message.user(contents),
@@ -207,6 +229,7 @@ class Conversation(
       maxOutputToken,
       thinkingConfig,
       responseFormat,
+      toolChoice,
     )
   }
 
@@ -224,9 +247,14 @@ class Conversation(
    * @param noRepeatNgramConfig Optional configuration for no repeat ngram.
    * @param suppressTokensConfig Optional configuration for suppressing specific tokens.
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
-   *   step.
+   *   step. For thinking models, both thinking (reasoning) tokens and the final response tokens
+   *   count towards this limit.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
-   * @return The model's response message.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
+   * @return The model's response message. Its [Message.finishReason] and [Message.executorStats]
+   *   say how the turn ended.
    * @throws IllegalStateException if the conversation is not alive, if the native layer returns an
    *   invalid response, or if the tool call limit is exceeded.
    * @throws LiteRtLmJniException if an error occurs during the native call.
@@ -241,6 +269,7 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
   ): Message =
     sendMessage(
       Contents.of(text),
@@ -251,6 +280,7 @@ class Conversation(
       maxOutputToken,
       thinkingConfig,
       responseFormat,
+      toolChoice,
     )
 
   /**
@@ -268,8 +298,12 @@ class Conversation(
    * @param noRepeatNgramConfig Optional configuration for no repeat ngram.
    * @param suppressTokensConfig Optional configuration for suppressing specific tokens.
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
-   *   step.
+   *   step. For thinking models, both thinking (reasoning) tokens and the final response tokens
+   *   count towards this limit.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
@@ -284,6 +318,7 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
   ) {
     if (responseFormat != null && !enableResponseFormat) {
       throw IllegalArgumentException(
@@ -305,6 +340,8 @@ class Conversation(
         suppressTokensConfig,
         maxOutputToken,
         responseFormat,
+        extraContextJsonString,
+        thinkingConfig,
       )
     LiteRtLmJni.nativeSendMessageAsync(
       handle,
@@ -314,11 +351,13 @@ class Conversation(
       visualTokenBudget,
       repetitionPenaltyConfig,
       noRepeatNgramConfig,
-      suppressTokensConfig,
+      suppressTokensConfig?.suppressTokens?.toIntArray(),
       maxOutputToken ?: -1,
       thinkingConfig,
       activeResponseFormat?.type?.value ?: 0,
       activeResponseFormat?.schemaOrPattern,
+      toolChoice.toNativeType(),
+      toolChoice.toNativeNames(),
     )
   }
 
@@ -337,8 +376,12 @@ class Conversation(
    * @param noRepeatNgramConfig Optional configuration for no repeat ngram.
    * @param suppressTokensConfig Optional configuration for suppressing specific tokens.
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
-   *   step.
+   *   step. For thinking models, both thinking (reasoning) tokens and the final response tokens
+   *   count towards this limit.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
@@ -353,7 +396,8 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
-  ) =
+    toolChoice: ToolChoice? = null,
+  ) {
     sendMessageAsync(
       Message.user(contents),
       callback,
@@ -364,7 +408,9 @@ class Conversation(
       maxOutputToken,
       thinkingConfig,
       responseFormat,
+      toolChoice,
     )
+  }
 
   /**
    * Send a text to the model and returns the response async with a callback.
@@ -381,8 +427,12 @@ class Conversation(
    * @param noRepeatNgramConfig Optional configuration for no repeat ngram.
    * @param suppressTokensConfig Optional configuration for suppressing specific tokens.
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
-   *   step.
+   *   step. For thinking models, both thinking (reasoning) tokens and the final response tokens
+   *   count towards this limit.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
@@ -397,7 +447,8 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
-  ) =
+    toolChoice: ToolChoice? = null,
+  ) {
     sendMessageAsync(
       Contents.of(text),
       callback,
@@ -408,7 +459,9 @@ class Conversation(
       maxOutputToken,
       thinkingConfig,
       responseFormat,
+      toolChoice,
     )
+  }
 
   /**
    * Sends a message to the model and returns the response async as a [Flow].
@@ -426,7 +479,11 @@ class Conversation(
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
    *   step.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
-   * @return A Flow of messages representing the model's response.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
+   * @return A Flow of messages representing the model's response. The last message has no content
+   *   and says how the turn ended, see [Message.finishReason].
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
@@ -440,6 +497,7 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
   ): Flow<Message> = callbackFlow {
     sendMessageAsync(
       message,
@@ -463,6 +521,7 @@ class Conversation(
       maxOutputToken,
       thinkingConfig,
       responseFormat,
+      toolChoice,
     )
     awaitClose {}
   }
@@ -483,7 +542,11 @@ class Conversation(
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
    *   step.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
-   * @return A Flow of messages representing the model's response.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
+   * @return A Flow of messages representing the model's response. The last message has no content
+   *   and says how the turn ended, see [Message.finishReason].
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
@@ -497,6 +560,7 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
   ): Flow<Message> =
     sendMessageAsync(
       Message.user(contents),
@@ -507,6 +571,7 @@ class Conversation(
       maxOutputToken,
       thinkingConfig,
       responseFormat,
+      toolChoice,
     )
 
   /**
@@ -525,7 +590,11 @@ class Conversation(
    * @param maxOutputToken Optional override for the maximum number of output tokens per decode
    *   step.
    * @param thinkingConfig Optional configuration for thinking/reasoning generation.
-   * @return A Flow of messages representing the model's response.
+   * @param toolChoice Optional choice of whether and which tools the model may call for this
+   *   message. It is only used if the conversation has tools and was created with
+   *   [ExperimentalFlags.enableConversationConstrainedDecoding] set to true.
+   * @return A Flow of messages representing the model's response. The last message has no content
+   *   and says how the turn ended, see [Message.finishReason].
    * @throws IllegalStateException if the conversation has already been closed or the content is
    *   empty.
    */
@@ -539,6 +608,7 @@ class Conversation(
     maxOutputToken: Int? = null,
     thinkingConfig: ThinkingConfig? = null,
     responseFormat: ResponseFormat? = null,
+    toolChoice: ToolChoice? = null,
   ): Flow<Message> =
     sendMessageAsync(
       Contents.of(text),
@@ -549,10 +619,10 @@ class Conversation(
       maxOutputToken,
       thinkingConfig,
       responseFormat,
+      toolChoice,
     )
 
-  private fun handleToolCalls(toolCallsJsonObject: JsonObject): JsonObject {
-    val toolCallsJSONArray = toolCallsJsonObject.getAsJsonArray("tool_calls")
+  private fun handleToolCalls(toolCallsJSONArray: JsonArray): JsonObject {
     val toolResponsesJSONArray = JsonArray()
 
     for (toolCallElement in toolCallsJSONArray) {
@@ -579,17 +649,22 @@ class Conversation(
     }
   }
 
-  private inner class JniMessageCallbackImpl(
+  // Internal for testing.
+  internal inner class JniMessageCallbackImpl(
     private val callback: MessageCallback,
     private val repetitionPenaltyConfig: RepetitionPenaltyConfig? = null,
     private val noRepeatNgramConfig: NoRepeatNgramConfig? = null,
     private val suppressTokensConfig: SuppressTokensConfig? = null,
     private val maxOutputToken: Int? = null,
     private val responseFormat: ResponseFormat? = null,
+    // Reused when sending tool responses, so the whole turn renders with the same context and
+    // thinking settings (e.g. enable_thinking) as the original message.
+    private val extraContextJsonString: String = "{}",
+    private val thinkingConfig: ThinkingConfig? = null,
   ) : LiteRtLmJni.JniMessageCallback {
 
-    /** The tool response to be returned back */
-    private var pendingToolResponseJSONMessage: JsonObject? = null
+    /** The tool calls accumulated across all streamed chunks of the current model turn. */
+    private var pendingToolCalls = JsonArray()
     private var toolCallCount = 0
 
     override fun onMessage(messageJsonString: String) {
@@ -600,6 +675,25 @@ class Conversation(
           callback.onMessage(jsonToMessage(messageJsonObject))
           return
         }
+        pendingToolCalls.addAll(messageJsonObject.getAsJsonArray("tool_calls"))
+      } else if (messageJsonObject.has("content") or messageJsonObject.has("channels")) {
+        callback.onMessage(jsonToMessage(messageJsonObject))
+      }
+    }
+
+    /**
+     * Executes and clears the pending tool calls, returning the tool response message, or null if
+     * there is none. Internal for testing.
+     */
+    internal fun takePendingToolResponse(): JsonObject? {
+      if (pendingToolCalls.isEmpty) return null
+      val toolCalls = pendingToolCalls
+      pendingToolCalls = JsonArray()
+      return handleToolCalls(toolCalls)
+    }
+
+    override fun onDone(endOfTurnJson: String?) {
+      if (!pendingToolCalls.isEmpty) {
         if (toolCallCount >= RECURRING_TOOL_CALL_LIMIT) {
           callback.onError(
             IllegalStateException(
@@ -609,34 +703,47 @@ class Conversation(
           return
         }
         toolCallCount++
-        pendingToolResponseJSONMessage = handleToolCalls(messageJsonObject)
-      } else if (messageJsonObject.has("content") or messageJsonObject.has("channels")) {
-        callback.onMessage(jsonToMessage(messageJsonObject))
-      }
-    }
-
-    override fun onDone() {
-      val localToolResponse = pendingToolResponseJSONMessage
-      if (localToolResponse != null) {
-        val activeResponseFormat = resolveResponseFormat(localToolResponse, responseFormat)
-        // If there is pending tool response message, send the message.
-        LiteRtLmJni.nativeSendMessageAsync(
-          handle,
-          localToolResponse.toString(),
-          "{}",
-          this@JniMessageCallbackImpl,
-          @OptIn(ExperimentalApi::class) ExperimentalFlags.visualTokenBudget,
-          repetitionPenaltyConfig,
-          noRepeatNgramConfig,
-          suppressTokensConfig,
-          maxOutputToken ?: -1,
-          null,
-          activeResponseFormat?.type?.value ?: 0,
-          activeResponseFormat?.schemaOrPattern,
-        )
-        pendingToolResponseJSONMessage = null // Clear after sending
+        // This runs on the native callback thread, so an exception thrown here would crash the
+        // app. Report it to the caller instead.
+        try {
+          val localToolResponse = checkNotNull(takePendingToolResponse())
+          val activeResponseFormat = resolveResponseFormat(localToolResponse, responseFormat)
+          // If there is pending tool response message, send the message.
+          LiteRtLmJni.nativeSendMessageAsync(
+            handle,
+            localToolResponse.toString(),
+            extraContextJsonString,
+            this@JniMessageCallbackImpl,
+            @OptIn(ExperimentalApi::class) ExperimentalFlags.visualTokenBudget,
+            repetitionPenaltyConfig,
+            noRepeatNgramConfig,
+            suppressTokensConfig?.suppressTokens?.toIntArray(),
+            maxOutputToken ?: -1,
+            thinkingConfig,
+            activeResponseFormat?.type?.value ?: 0,
+            activeResponseFormat?.schemaOrPattern,
+            // The tool choice applies to the first message only, to avoid endless recursive tool
+            // calls. For finer control, disable automatic tool calling.
+            toolChoiceType = 0,
+            toolChoiceNames = null,
+          )
+        } catch (e: Exception) {
+          callback.onError(e)
+        }
       } else {
-        // If no pending action, then call onDone to the original user callback.
+        // The turn really ended, so its end-of-turn message is the last one the caller gets. The
+        // end-of-turn of a tool call round is dropped above, as the turn goes on. This runs on the
+        // native callback thread, so a malformed end-of-turn is dropped instead of throwing, which
+        // would crash the app and skip onDone().
+        val endOfTurn =
+          try {
+            endOfTurnJson?.let { jsonToMessage(JsonParser.parseString(it).asJsonObject) }
+          } catch (_: RuntimeException) {
+            null
+          }
+        if (endOfTurn?.finishReason != null) {
+          callback.onMessage(endOfTurn)
+        }
         callback.onDone()
       }
     }
@@ -728,6 +835,24 @@ class Conversation(
   }
 
   /**
+   * Clones the current conversation into a new [Conversation] instance sharing the current history,
+   * KV cache state, and configuration.
+   *
+   * @return A new [Conversation] instance with the cloned state.
+   * @throws IllegalStateException if the conversation is not alive.
+   * @throws LiteRtLmJniException if the native clone operation fails.
+   */
+  fun clone(): Conversation {
+    checkIsAlive()
+    return Conversation(
+      LiteRtLmJni.nativeCloneConversation(handle),
+      toolManager,
+      automaticToolCalling,
+      enableResponseFormat,
+    )
+  }
+
+  /**
    * Closes the conversation and releases the native conversation's resources.
    *
    * @throws IllegalStateException if the conversation has already been closed.
@@ -752,7 +877,8 @@ class Conversation(
      */
     private const val RECURRING_TOOL_CALL_LIMIT = 25
 
-    private fun jsonToMessage(messageJsonObject: JsonObject): Message {
+    /** Converts a message from the native layer to a [Message]. Internal for testing. */
+    internal fun jsonToMessage(messageJsonObject: JsonObject): Message {
       val contents = mutableListOf<Content>()
 
       if (messageJsonObject.has("content")) {
@@ -790,9 +916,22 @@ class Conversation(
         }
       }
 
-      // Note: consider to parse the "role" from the messageJsonObject.
-      // It seems that models can return "assistant" or "model".
-      return Message.model(Contents.of(contents), toolCalls, channels)
+      // A null `finish_reason` counts as missing, like in the native layer. Executor stats are only
+      // kept on a message that ends a turn.
+      val finishReason = messageJsonObject.get("finish_reason")?.asStringOrNull()
+      return Message(
+        Role.MODEL,
+        Contents.of(contents),
+        toolCalls,
+        channels,
+        finishReason = finishReason,
+        executorStats =
+          if (finishReason != null) {
+            messageJsonObject.objectOrNull("executor_stats")?.let(::parseExecutorStats)
+          } else {
+            null
+          },
+      )
     }
   }
 }
@@ -803,9 +942,11 @@ interface MessageCallback {
    * Called when a new message chunk is available from the model.
    *
    * This method may be called multiple times for a single `sendMessageAsync` call as the model
-   * streams its response.
+   * streams its response. Its last call, right before [onDone], gets a message without content
+   * whose [Message.finishReason] and [Message.executorStats] say how the turn ended. A turn that
+   * fails has no such message.
    *
-   * @param contents The message chunk.
+   * @param message The message chunk.
    */
   fun onMessage(message: Message)
 

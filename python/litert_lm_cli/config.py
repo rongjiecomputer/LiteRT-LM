@@ -36,6 +36,8 @@ KEY_TOP_P = "top_p"
 KEY_TOP_K = "top_k"
 KEY_SEED = "seed"
 KEY_GPU_DECODE_STEPS_PER_SYNC = "gpu_decode_steps_per_sync"
+KEY_HEAD_CHUNKED_ATTENTION_MIB = "head_chunked_attention_mib"
+KEY_KV_CACHE_TYPE = "kv_cache_type"
 KEY_SPECULATIVE_DECODING = "speculative_decoding"
 KEY_THINKING = "thinking"
 KEY_THINKING_BUDGET = "thinking_budget"
@@ -57,7 +59,10 @@ class ModelConfig:
   top_k: int | None = None
   seed: int | None = None
   gpu_decode_steps_per_sync: int | None = None
-  speculative_decoding: bool | None = None
+  head_chunked_attention_mib: int | None = None
+  kv_cache_type: str | None = None
+  # "on", "off" or "adaptive"; booleans are deprecated (True is "on").
+  speculative_decoding: bool | str | None = None
   thinking: bool | None = None
   thinking_budget: int | None = None
   activation_data_type: str | None = None
@@ -86,6 +91,10 @@ class ModelConfig:
       self.seed = other.seed
     if other.gpu_decode_steps_per_sync is not None:
       self.gpu_decode_steps_per_sync = other.gpu_decode_steps_per_sync
+    if other.head_chunked_attention_mib is not None:
+      self.head_chunked_attention_mib = other.head_chunked_attention_mib
+    if other.kv_cache_type is not None:
+      self.kv_cache_type = other.kv_cache_type
     if other.speculative_decoding is not None:
       self.speculative_decoding = other.speculative_decoding
     if other.thinking is not None:
@@ -171,6 +180,8 @@ def _parse_model_config(data: dict[str, Any]) -> ModelConfig:
       top_k=data.get(KEY_TOP_K),
       seed=data.get(KEY_SEED),
       gpu_decode_steps_per_sync=data.get(KEY_GPU_DECODE_STEPS_PER_SYNC),
+      head_chunked_attention_mib=data.get(KEY_HEAD_CHUNKED_ATTENTION_MIB),
+      kv_cache_type=data.get(KEY_KV_CACHE_TYPE),
       speculative_decoding=data.get(KEY_SPECULATIVE_DECODING),
       thinking=data.get(KEY_THINKING),
       thinking_budget=data.get(KEY_THINKING_BUDGET),
@@ -211,6 +222,22 @@ def _validate_instance(
       if target_schema is not None:
         _validate_instance(instance, target_schema, root_schema, path)
         return
+
+  if "oneOf" in schema:
+    matches = 0
+    for sub_schema in schema["oneOf"]:
+      try:
+        _validate_instance(instance, sub_schema, root_schema, path)
+        matches += 1
+      except _SchemaValidationError:
+        pass
+    if matches != 1:
+      raise _SchemaValidationError(
+          f"{instance!r} is not valid under any of the given schemas"
+          if matches == 0
+          else f"{instance!r} is valid under each of the given schemas",
+          path,
+      )
 
   expected_type = schema.get("type")
   if expected_type:
@@ -299,19 +326,16 @@ def _validate_schema(
     ) from e
 
 
-def load_config(config_path: str | None = None) -> AppConfig:
+def load_config() -> AppConfig:
   """Loads and validates the configuration file."""
   global _CACHED_CONFIG
-  if config_path is None and _CACHED_CONFIG is not None:
+  if _CACHED_CONFIG is not None:
     return _CACHED_CONFIG
 
-  resolved_path = (
-      os.path.abspath(os.path.expanduser(config_path))
-      if config_path is not None
-      else get_config_path()
-  )
+  resolved_path = get_config_path()
   if not os.path.exists(resolved_path):
-    return AppConfig()
+    _CACHED_CONFIG = AppConfig()
+    return _CACHED_CONFIG
 
   config_name = os.path.basename(resolved_path)
   try:
@@ -341,8 +365,7 @@ def load_config(config_path: str | None = None) -> AppConfig:
     for model_id, model_data in config_data[KEY_MODELS].items():
       app_config.models[model_id] = _parse_model_config(model_data)
 
-  if config_path is None:
-    _CACHED_CONFIG = app_config
+  _CACHED_CONFIG = app_config
   return app_config
 
 

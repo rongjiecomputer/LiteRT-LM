@@ -90,8 +90,6 @@ fetch the latest prebuilt binaries.
 
 > Note: In order to run on GPU on all platforms, we need to take extra steps:
 >
-> 1.  Add `--define=litert_runtime_link_mode=dynamic`
->     `--define=resolve_symbols_in_exec=false` in the build command.
 > 1.  `mkdir -p <test_dir>; cp <your litert_lm_main> <test_dir>; cp
 >     ./prebuilt/<your OS>/<shared libaries> <test_dir>/` and make sure the
 >     prebuilt .so/.dll/.dylib files are in the same directory as
@@ -282,6 +280,12 @@ With the above set up, let's try to build the `litert_lm_main` binary:
 
 ```
 bazel build --config=android_arm64 //runtime/engine:litert_lm_main
+```
+
+*Note: On macOS, host tool compilation (such as `rules_rust` procedural macros) requires macOS host configuration. If running on an older checkout or encountering crate errors like `can't find crate for thiserror_impl`, explicitly pass `--enable_platform_specific_config`:*
+
+```
+bazel build --config=android_arm64 --enable_platform_specific_config //runtime/engine:litert_lm_main
 ```
 
 </details>

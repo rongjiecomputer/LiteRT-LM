@@ -69,6 +69,15 @@ and
 
 `latest.release` can be used to get the latest release.
 
+`litertlm-android` 0.17.0, 0.17.1, 0.18.0 and 0.18.1 carry Kotlin metadata 2.4.0
+and bring kotlin-reflect 2.4.0 and kotlin-stdlib 2.4.0 onto the compile
+classpath, so the Kotlin code in a consuming module needs Kotlin 2.3 or newer; a
+2.2.x compiler fails with errors including `Class
+'com.google.ai.edge.litertlm.Engine' was compiled with an incompatible version
+of Kotlin. The actual metadata version is 2.4.0, but the compiler version 2.2.0
+can read versions up to 2.3.0`. 0.16.1 carries metadata 2.3.0 and builds with
+Kotlin 2.2 or newer.
+
 ### 2. Initialize the Engine
 
 The `Engine` is the entry point to the API. Initialize it with the model path
@@ -229,6 +238,32 @@ import kotlinx.coroutines.launch
 conversation.sendMessageAsync("What is the capital of France?")
     .catch { ... } // Error during streaming
     .collect { print(it.toString()) }
+```
+
+**How the turn ended:**
+
+The message that ends a turn has a `finishReason`: the response of
+`sendMessage`, or the last message of a stream, which has no content and comes
+right before `onDone()` or the end of the Flow. A turn that fails or is
+cancelled has no such message. The message also has the turn's `executorStats`,
+e.g. speculative decoding rounds and accepted draft tokens, or null when the
+turn has none. `finishReason` is one of:
+
+*   `"stop"`: the model finished its response, or the response reached
+    `maxOutputToken`.
+*   `"max_tokens"`: the conversation filled the engine's context window
+    (`EngineConfig.maxNumTokens`), which cut the response off.
+
+More values may be added, so treat unknown ones as the end of the turn too.
+
+```kotlin
+conversation.sendMessageAsync("What is the capital of France?").collect { message ->
+    if (message.finishReason == null) {
+        print(message)
+    } else {
+        println("\nMTP rounds: ${message.executorStats?.metrics?.get("mtp_rounds")}")
+    }
+}
 ```
 
 ### 5. Multi-Modality

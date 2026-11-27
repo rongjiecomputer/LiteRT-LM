@@ -30,7 +30,7 @@
 #include "omni/base/stage.h"
 #include "runtime/framework/threadpool.h"
 
-namespace litert_lm::omni {
+namespace litert::omni {
 
 // Schedules stages asynchronously using a thread pool and calls a callback on
 // error or when the stream ends.
@@ -71,22 +71,45 @@ class AsyncStageScheduler {
   // Returns absl::DeadlineExceededError if the timeout is reached before all
   // stages finish.
   absl::Status Stop(absl::Duration timeout) {
+    {
+      absl::MutexLock lock(mutex_);
+      if (state_ != State::kRunning && state_ != State::kStopping) {
+        state_ = State::kStopped;
+        return absl::OkStatus();
+      }
+      state_ = State::kStopping;
+
+      auto condition = [this] {
+        mutex_.AssertHeld();
+        return !IsAnyStageRunning();
+      };
+      if (!mutex_.AwaitWithTimeout(absl::Condition(&condition), timeout)) {
+        return absl::DeadlineExceededError(
+            "Timeout reached while waiting for stages to finish.");
+      }
+    }
+    ABSL_RETURN_IF_ERROR(thread_pool_.WaitUntilDone(timeout));
     absl::MutexLock lock(mutex_);
-    if (state_ != State::kRunning && state_ != State::kStopping) {
-      state_ = State::kStopped;
+    state_ = State::kStopped;
+    return absl::OkStatus();
+  }
+
+  // Waits until no stage is running or the scheduler is stopped.
+  // Returns absl::DeadlineExceededError if the timeout is reached before stages
+  // become idle.
+  absl::Status WaitForIdleOrStopped(absl::Duration timeout) {
+    absl::MutexLock lock(mutex_);
+    if (state_ == State::kNotStarted || state_ == State::kStopped) {
       return absl::OkStatus();
     }
-    state_ = State::kStopping;
-
     auto condition = [this] {
       mutex_.AssertHeld();
-      return !IsAnyStageRunning();
+      return state_ == State::kStopped || !IsAnyStageRunning();
     };
     if (!mutex_.AwaitWithTimeout(absl::Condition(&condition), timeout)) {
       return absl::DeadlineExceededError(
           "Timeout reached while waiting for stages to finish.");
     }
-    state_ = State::kStopped;
     return absl::OkStatus();
   }
 
@@ -99,10 +122,23 @@ class AsyncStageScheduler {
   enum class State { kNotStarted, kRunning, kStopping, kStopped };
 
   void CallCallbackOnError(absl::Status status) {
-    // Lock mutex_ even when status is ok to inform schedule the state change.
-    absl::MutexLock lock(mutex_);
-    if (!status.ok() && state_ == State::kRunning && !callback_(status).ok()) {
-      state_ = State::kStopping;
+    if (status.ok()) return;
+    bool should_call = false;
+    {
+      absl::MutexLock lock(mutex_);
+      if (state_ == State::kRunning) {
+        should_call = true;
+      }
+      // Note: Transition directly to kStopped rather than kStopping.
+      // kStopping is a transitional state reserved for an external caller in
+      // Stop() actively waiting on `!IsAnyStageRunning()`. Here, in an internal
+      // error/EOS callback triggered from worker threads, setting kStopped
+      // immediately halts the recursive scheduling loop and ensures subsequent
+      // calls to Stop() or Reset() exit cleanly without waiting on timeouts.
+      state_ = State::kStopped;
+    }
+    if (should_call) {
+      callback_(status).IgnoreError();
     }
   }
 
@@ -116,7 +152,17 @@ class AsyncStageScheduler {
         return;
       }
       absl::Status status = stage.Schedule();
-      if (!status.ok() && !absl::IsNotFound(status)) {
+      const bool is_source_stage =
+          !stages_.empty() && &stage == stages_.front();
+      if (!status.ok() &&
+          // Ignore NotFoundError: the stage is already running/being scheduled
+          // on another thread or currently has no ready input work.
+          !absl::IsNotFound(status) &&
+          // Ignore OutOfRangeError from the source stage: the source stage
+          // reached end-of-stream while downstream stages may still have queued
+          // or in-flight work to drain; ScheduleReadyStages() reports
+          // OutOfRangeError once all stages are idle and drained.
+          !(is_source_stage && absl::IsOutOfRange(status))) {
         CallCallbackOnError(status);
       }
     });
@@ -179,6 +225,6 @@ class AsyncStageScheduler {
   State state_ ABSL_GUARDED_BY(mutex_) = State::kNotStarted;
 };
 
-}  // namespace litert_lm::omni
+}  // namespace litert::omni
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_OMNI_BASE_ASYNC_STAGE_SCHEDULER_H_

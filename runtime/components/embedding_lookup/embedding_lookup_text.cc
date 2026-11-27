@@ -16,6 +16,7 @@
 
 #include <sys/types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
@@ -39,9 +41,13 @@
 #include "litert/cc/litert_environment.h"  // from @litert
 #include "litert/cc/litert_macros.h"  // from @litert
 #include "litert/cc/litert_model.h"  // from @litert
+#include "litert/cc/litert_model_types.h"  // from @litert
 #include "litert/cc/litert_options.h"  // from @litert
 #include "litert/cc/litert_tensor_buffer.h"  // from @litert
 #include "runtime/util/status_macros.h"  // NOLINT
+#if defined(__EMSCRIPTEN__)
+#include "litert/cc/options/litert_gpu_options.h"  // from @litert
+#endif
 #if defined(__ANDROID__)
 #include "litert/cc/options/litert_qualcomm_options.h"  // from @litert
 #endif
@@ -256,38 +262,77 @@ EmbeddingLookupText::Create(
     litert::Environment& env, const litert::Model* absl_nonnull model,
     std::optional<std::string> signature_key,
     std::optional<ScopedFile> external_weight_file,
-    litert::Options::ScopedWeightSectionMap external_weight_sections) {
+    litert::Options::ScopedWeightSectionMap external_weight_sections,
+    const absl::flat_hash_map<std::string, absl::Span<const std::byte>>*
+        weight_in_memory_map) {
   auto handler = std::unique_ptr<EmbeddingLookupText>(new EmbeddingLookupText(
       env, model, std::move(signature_key), std::move(external_weight_file),
-      std::move(external_weight_sections)));
+      std::move(external_weight_sections), weight_in_memory_map));
+  ABSL_RETURN_IF_ERROR(handler->Initialize());
+  return handler;
+}
+
+absl::StatusOr<std::unique_ptr<EmbeddingLookupText>>
+EmbeddingLookupText::Create(litert::Environment& env,
+                            litert::CompiledModel compiled_model,
+                            std::optional<std::string> signature_key) {
+  auto handler = std::unique_ptr<EmbeddingLookupText>(new EmbeddingLookupText(
+      env, std::move(compiled_model), std::move(signature_key)));
   ABSL_RETURN_IF_ERROR(handler->Initialize());
   return handler;
 }
 
 absl::Status EmbeddingLookupText::Initialize() {
-  LITERT_ASSIGN_OR_RETURN(auto options, Options::Create());
+  std::vector<SimpleSignature> signatures;
+  if (!compiled_model_.has_value()) {
+    if (model_ == nullptr) {
+      return absl::FailedPreconditionError(
+          "Model is null but compiled_model_ is not provided.");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto options, Options::Create());
 #if defined(__ANDROID__)
-  options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
-                                  litert::HwAccelerators::kCpu);
+    options.SetHardwareAccelerators(litert::HwAccelerators::kNpu |
+                                    litert::HwAccelerators::kCpu);
 #else
-  options.SetHardwareAccelerators(litert::HwAccelerators::kCpu);
+    options.SetHardwareAccelerators(litert::HwAccelerators::kCpu);
 #endif
-  if (external_weight_file_.has_value() && !external_weight_sections_.empty()) {
-    LITERT_RETURN_IF_ERROR(options.SetExternalWeightScopedFile(
-        *external_weight_file_, std::move(external_weight_sections_)));
-  }
+    if (external_weight_file_.has_value() &&
+        !external_weight_sections_.empty()) {
+      auto res = options.SetExternalWeightScopedFile(
+          *external_weight_file_, std::move(external_weight_sections_));
+      if (!res.HasValue()) {
+        ABSL_LOG(ERROR) << "  SetExternalWeightScopedFile failed: "
+                        << res.Error().Message();
+        return absl::InternalError(res.Error().Message());
+      }
+    }
+    if (weight_in_memory_map_ != nullptr) {
+      auto res = options.SetWeightInMemoryMap(weight_in_memory_map_);
+      if (!res.HasValue()) {
+        ABSL_LOG(ERROR) << "  SetWeightInMemoryMap failed: "
+                        << res.Error().Message();
+        return absl::InternalError(res.Error().Message());
+      }
+    }
 #if defined(__ANDROID__)
-  LITERT_ASSIGN_OR_RETURN(::litert::qualcomm::QualcommOptions & qnn_opts,
-                          options.GetQualcommOptions());
-  qnn_opts.SetLogLevel(::litert::qualcomm::QualcommOptions::LogLevel::kOff);
-  qnn_opts.SetHtpPerformanceMode(
-      ::litert::qualcomm::QualcommOptions::HtpPerformanceMode::
-          kSustainedHighPerformance);
+    LITERT_ASSIGN_OR_RETURN(
+        ::litert::qualcomm::QualcommOptions & qnn_opts,
+        options.GetOptions<::litert::qualcomm::QualcommOptions>());
+    qnn_opts.SetLogLevel(::litert::qualcomm::QualcommOptions::LogLevel::kOff);
+    qnn_opts.SetHtpPerformanceMode(
+        ::litert::qualcomm::QualcommOptions::HtpPerformanceMode::
+            kSustainedHighPerformance);
 #endif
 
-  LITERT_ASSIGN_OR_RETURN(compiled_model_, litert::CompiledModel::Create(
-                                               env_, model_.Get(), options));
-  LITERT_ASSIGN_OR_RETURN(auto signatures, model_.GetSignatures());
+    LITERT_ASSIGN_OR_RETURN(compiled_model_, litert::CompiledModel::Create(
+                                                 env_, model_->Get(), options));
+    LITERT_ASSIGN_OR_RETURN(auto temp_signatures, model_->GetSignatures());
+    signatures = std::move(temp_signatures);
+  } else {
+    LITERT_ASSIGN_OR_RETURN(auto temp_signatures,
+                            compiled_model_->GetSignatures());
+    signatures = std::move(temp_signatures);
+  }
 
   if (signature_key_.has_value()) {
     bool found = false;
@@ -368,5 +413,4 @@ absl::Status EmbeddingLookupText::Initialize() {
 
   return absl::OkStatus();
 }
-
 }  // namespace litert::lm

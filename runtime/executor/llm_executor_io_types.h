@@ -20,17 +20,15 @@
 #include <memory>
 #include <optional>
 #include <ostream>
-#include <random>
 #include <utility>
 #include <vector>
 
 #include "absl/status/statusor.h"  // from @com_google_absl
-#include "absl/types/span.h"  // from @com_google_absl
-#include "litert/cc/litert_tensor_buffer.h"  // from @litert
-#include "runtime/components/logits_processor/constrained_decoding/constrained_decoder.h"
-#include "runtime/components/logits_processor/logits_processor.h"
+#include "runtime/components/constrained_decoding/constrained_decoder.h"
+#include "runtime/components/random_state.h"
 #include "runtime/executor/llm_executor_processed_tokens.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/speculative_decoding_mode.h"
 
 namespace litert::lm {
 
@@ -80,9 +78,6 @@ class AudioContext {
 struct RuntimeState {
   // The current time step.
   int current_step = 0;
-
-  // Random generator for sampling step.
-  std::shared_ptr<std::default_random_engine> rand_gen;
 
   // Whether decode has been run ever after prefill.
   // This is only used by the compiled model executor to determine whether
@@ -288,28 +283,35 @@ class ExecutorAudioData {
   ExecutorAudioData() = default;
 
   // Constructor that moves optional TensorBuffers
-  // embeddings: Flattened audio embedding matrix with shape
+  // projected_audio_embeddings: Flattened audio embedding matrix with shape
   //   [audio_tokens_num, model_dimension].
   // per_layer_embeddings: Flattened audio per layer embeddings tensor with
   //   shape [stack_size, audio_tokens_num, per_layer_embedding_dimension].
   // valid_tokens: The number of valid tokens in the audio embeddings.
   ExecutorAudioData(
-      std::optional<::litert::TensorBuffer>&& embeddings,
+      std::optional<::litert::TensorBuffer>&& projected_audio_embeddings,
       std::optional<::litert::TensorBuffer>&& per_layer_embeddings,
       int valid_tokens = -1);
 
   // Getters:
-  absl::StatusOr<const ::litert::TensorBuffer*> GetEmbeddingsPtr() const;
-  absl::StatusOr<::litert::TensorBuffer*> GetMutableEmbeddingsPtr();
+  absl::StatusOr<const ::litert::TensorBuffer*> GetProjectedAudioEmbeddingsPtr()
+      const;
+  absl::StatusOr<::litert::TensorBuffer*>
+  GetMutableProjectedAudioEmbeddingsPtr();
   absl::StatusOr<const ::litert::TensorBuffer*> GetPerLayerEmbeddingsPtr()
       const;
   absl::StatusOr<::litert::TensorBuffer*> GetMutablePerLayerEmbeddingsPtr();
+  absl::StatusOr<const ::litert::TensorBuffer*> GetAudioEmbeddingsPtr() const;
+  absl::StatusOr<::litert::TensorBuffer*> GetMutableAudioEmbeddingsPtr();
   int GetValidTokens() const;
 
   // Setters:
-  void SetEmbeddings(std::optional<::litert::TensorBuffer>&& embeddings);
+  void SetProjectedAudioEmbeddings(
+      std::optional<::litert::TensorBuffer>&& projected_audio_embeddings);
   void SetPerLayerEmbeddings(
       std::optional<::litert::TensorBuffer>&& per_layer_embeddings);
+  void SetAudioEmbeddings(
+      std::optional<::litert::TensorBuffer>&& audio_embeddings);
   void SetValidTokens(int valid_tokens);
 
   // Duplicates the ExecutorAudioData. This method relies on the
@@ -318,8 +320,9 @@ class ExecutorAudioData {
   absl::StatusOr<ExecutorAudioData> Duplicate() const;
 
  private:
-  std::optional<::litert::TensorBuffer> embeddings_;
+  std::optional<::litert::TensorBuffer> projected_audio_embeddings_;
   std::optional<::litert::TensorBuffer> per_layer_embeddings_;
+  std::optional<::litert::TensorBuffer> audio_embeddings_;
 
   // The number of valid tokens in the audio embeddings. This is used to
   // determine the number of audio tokens to be actually used.
@@ -355,6 +358,10 @@ class ExecutorInputs {
       const;
   absl::StatusOr<::litert::TensorBuffer*>
   GetMutableVisionPerLayerEmbeddingsPtr();
+  absl::StatusOr<const ::litert::TensorBuffer*> GetProjectedAudioEmbeddingsPtr()
+      const;
+  absl::StatusOr<::litert::TensorBuffer*>
+  GetMutableProjectedAudioEmbeddingsPtr();
   absl::StatusOr<const ::litert::TensorBuffer*> GetAudioEmbeddingsPtr() const;
   absl::StatusOr<::litert::TensorBuffer*> GetMutableAudioEmbeddingsPtr();
   absl::StatusOr<const ::litert::TensorBuffer*> GetAudioPerLayerEmbeddingsPtr()
@@ -381,9 +388,11 @@ class ExecutorPrefillParams {
   // - current_step: -1
   // - wait_for_completion: false
   // - cancel: nullptr
+  // - max_prefill_sequence_length: std::nullopt
+  // - random_state: nullptr
   ExecutorPrefillParams() = default;
 
-  // Parameterized constructor for all values
+  // Parameterized constructor; leaves `random_state` null.
   ExecutorPrefillParams(
       int current_step, bool wait_for_completion,
       const std::atomic_bool* cancel,
@@ -401,6 +410,24 @@ class ExecutorPrefillParams {
   absl::StatusOr<int> GetMaxPrefillSequenceLength() const;
   void SetMaxPrefillSequenceLength(
       std::optional<int> max_prefill_sequence_length);
+
+  // The session's random state, for executors that sample the first output
+  // token at the end of prefill. See `ExecutorDecodeParams::SetRandomState()`.
+  RandomState* GetRandomState() const;
+  void SetRandomState(RandomState* random_state);
+
+  // Optional monotonic counter incremented after each prefill chunk completes,
+  // used by execution managers to detect prefill progress (by checking whether
+  // the value changed) without taking locks or needing a reset between calls.
+  // The caller retains ownership and must ensure it outlives the Prefill call.
+  //
+  // Note: Asking each executor implementation to call `RecordProgress()` is a
+  // pragmatic interim hook; long-term, prefill progress/chunking should be
+  // handled architecturally at the execution-manager / executor boundary
+  // instead of per executor.
+  std::atomic<uint64_t>* GetProgressCounter() const;
+  void SetProgressCounter(std::atomic<uint64_t>* progress_counter);
+  void RecordProgress() const;
 
  private:
   // The current step to prefill.
@@ -421,6 +448,9 @@ class ExecutorPrefillParams {
   // need to limit the maximum sequence length used for prefill. If not set, all
   // prefill signatures are considered during prefill.
   std::optional<int> max_prefill_sequence_length_;
+
+  RandomState* random_state_ = nullptr;
+  std::atomic<uint64_t>* progress_counter_ = nullptr;
 };
 std::ostream& operator<<(std::ostream& os, const ExecutorPrefillParams& params);
 
@@ -429,19 +459,16 @@ class ExecutorDecodeParams {
  public:
   ExecutorDecodeParams() = default;
 
-  // Sets the logits processor list. The caller retains ownership of the
-  // processors and must ensure it outlives the ExecutorDecodeParams.
-  void SetLogitsProcessorList(std::vector<LogitsProcessor*> logits_processors);
+  // Sets the constrained decoder. The caller retains ownership of the decoder
+  // and must ensure it outlives the ExecutorDecodeParams.
+  void SetConstrainedDecoder(ConstrainedDecoder* constrained_decoder) {
+    constrained_decoder_ = constrained_decoder;
+  }
 
-  // Returns the logits processor list if it exists. Otherwise, returns an
-  // empty span.
-  absl::Span<LogitsProcessor* const> GetLogitsProcessorList() const;
-
-  // Returns the constraint decoder if it exists. Otherwise, returns nullptr.
-  //
-  // TODO(b/517779380): Remove this method once the logits processor is fully
-  // supported in the hand-written path.
-  ConstrainedDecoder* GetConstraintDecoder() const;
+  // Returns the constrained decoder if it exists. Otherwise, returns nullptr.
+  ConstrainedDecoder* GetConstrainedDecoder() const {
+    return constrained_decoder_;
+  }
 
   // Sets an optional cancellation flag for the decode process. (eg. for
   // diffusion-llm).
@@ -452,13 +479,62 @@ class ExecutorDecodeParams {
   // Returns the cancellation flag if set, otherwise nullptr.
   const std::atomic<bool>* GetCancelled() const { return cancelled_; }
 
+  // Sets the speculative decoding configuration for this decode step. See
+  // `SpeculativeDecodingConfig`; an unset mode inherits the engine's
+  // speculative decoding configuration.
+  void SetSpeculativeDecodingConfig(
+      const SpeculativeDecodingConfig& speculative_decoding_config) {
+    speculative_decoding_config_ = speculative_decoding_config;
+  }
+
+  // Returns the speculative decoding configuration for this decode step.
+  const SpeculativeDecodingConfig& GetSpeculativeDecodingConfig() const {
+    return speculative_decoding_config_;
+  }
+
+  // Sets the most tokens the caller takes from this decode step and the ones
+  // after it before the response ends (its output or context limit): an
+  // executor that runs steps ahead of its caller stops there.
+  void SetMaxNumTokensToEmit(int max_num_tokens_to_emit) {
+    max_num_tokens_to_emit_ = max_num_tokens_to_emit;
+  }
+
+  // Returns the most tokens the caller takes, if it said.
+  std::optional<int> GetMaxNumTokensToEmit() const {
+    return max_num_tokens_to_emit_;
+  }
+
+  // Lends the session's random state to this step. An executor that samples
+  // draws from it and advances it, so the session's stream continues across
+  // steps and executors keep no random state of their own. The caller retains
+  // ownership and must keep it alive for the step.
+  void SetRandomState(RandomState* random_state) {
+    random_state_ = random_state;
+  }
+
+  // Returns the session's random state, or nullptr if the caller lent none.
+  RandomState* GetRandomState() const { return random_state_; }
+
  private:
-  // List of active logits processors (e.g. repetition penalty, no-repeat
-  // ngram, token suppression, constrained decoding).
-  std::vector<LogitsProcessor*> logits_processors_;
+  ConstrainedDecoder* constrained_decoder_ = nullptr;
   const std::atomic<bool>* cancelled_ = nullptr;
+  SpeculativeDecodingConfig speculative_decoding_config_;
+  std::optional<int> max_num_tokens_to_emit_;
+  RandomState* random_state_ = nullptr;
 };
 std::ostream& operator<<(std::ostream& os, const ExecutorDecodeParams& params);
+
+// The result of `LlmExecutorBase::VerifyDraft()`.
+struct DraftVerificationResult {
+  // The new context tokens, in order: the accepted prefix of the draft, then
+  // the token decoded after it (a correction of the first rejected draft token,
+  // or the token after the whole draft), unless the last accepted draft token
+  // was verified without decoding a token after it. The last token is the new
+  // pending token, as with `Decode()`.
+  std::vector<int> tokens;
+  // The number of leading `tokens` that come from the draft.
+  int num_accepted = 0;
+};
 
 }  // namespace litert::lm
 

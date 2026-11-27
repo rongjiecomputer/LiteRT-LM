@@ -26,15 +26,27 @@
 #include <variant>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/log/log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "runtime/proto/sampler_params.pb.h"
 #include "runtime/executor/executor_settings_base.h"
+#include "runtime/executor/mtp_gating_policy.h"
+#include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/executor/ynnpack_mode.h"
 
 namespace litert::lm {
+
+// KV cache quantization type on global attention layers for supported models.
+enum class KvCacheType {
+  DEFAULT = 0,
+  INT8 = 1,
+};
+std::ostream& operator<<(std::ostream& os, const KvCacheType& kv_cache_type);
 
 struct GpuArtisanConfig {
   // Number of output candidates.
@@ -44,9 +56,11 @@ struct GpuArtisanConfig {
   bool wait_for_weight_uploads = false;
 
   // Number of decode steps per sync. Used by GPU only.
-  // Note: dynamic constraints with constrained decoding currently need this to
-  // be set to 1, but otherwise 3 is a more performant default.
-  uint32_t num_decode_steps_per_sync = 3;
+  //
+  // Increasing the value might give better performance but can break logit
+  // processing features like repeated token penalties, and constrained
+  // decoding. Only increase if you are not using those.
+  uint32_t num_decode_steps_per_sync = 1;
 
   // Sequence batch size for encoding. Used by GPU only. Number of input
   // tokens to process at a time for batch processing. Setting this value to 1
@@ -100,6 +114,20 @@ struct GpuArtisanConfig {
   // local attention. Prevents instantaneous rewinding, but saves a lot of
   // memory, especially for large models.
   bool use_autosized_ringbuffers = false;
+
+  // Target size in MiB for splitting multi-token GQA prefill attention scores
+  // across query-head chunks to reduce peak intermediate score buffer size.
+  // Negative values disable chunking, 0 uses the default target (768 MiB), and
+  // positive values specify the per-chunk target size in MiB.
+  int32_t head_chunked_attention_mib = -1;
+
+  // KV cache quantization type on global attention layers for supported models
+  // when static range quantization is not used.
+  KvCacheType kv_cache_type = KvCacheType::DEFAULT;
+
+  // Number of draft tokens for speculative decoding.
+  // 0 selects automatic default gamma (2).
+  uint32_t num_draft_tokens = 0;
 };
 
 std::ostream& operator<<(std::ostream& os, const GpuArtisanConfig& config);
@@ -135,63 +163,63 @@ struct CpuConfig {
   uint32_t number_of_threads = 4;
 
   // Whether YNNPACK should delegate supported operations before XNNPACK.
-  bool enable_ynnpack = false;
+  // Can be true (on), false (off), or auto (enabled only if SDPA ops are
+  // present).
+  YnnpackMode enable_ynnpack = YnnpackMode::kOff;
 };
 std::ostream& operator<<(std::ostream& os, const CpuConfig& config);
 
 struct NpuConfig {
+  // Whether the NPU backend is using LiteRT's generic compiler-plugin path
+  // instead of the specialized TF_LITE_AUX NPU executor.
+  bool use_generic_litert_compiler_plugin = false;
+
+  // For the following NPU options, std::nullopt means "not set by the user":
+  // the value is then taken from the model's LlmNpuExecutorMetadata if present
+  // (see LlmExecutorSettings::ResolveNpuSettings), and otherwise treated as
+  // false.
+
   // Whether to use NEON optimizations for greedy sampling on NPU.
-  bool enable_neon_for_npu_greedy_sampling = true;
+  std::optional<bool> enable_neon_for_npu_greedy_sampling = std::nullopt;
 
   // Whether to use manual mask update logic on NPU.
-  bool use_hw_masking_for_npu = true;
+  std::optional<bool> use_hw_masking_for_npu = std::nullopt;
 
   // Whether to use manual KV-cache update logic on NPU.
-  bool use_hw_cache_update_for_npu = true;
+  std::optional<bool> use_hw_cache_update_for_npu = std::nullopt;
 
   // Whether to use manual per-layer embedding lookup on NPU.
-  bool use_hw_ple_for_npu = true;
+  std::optional<bool> use_hw_ple_for_npu = std::nullopt;
 
   // Whether enable debug logging for NPU.
   bool enable_npu_debug_logging = false;
 };
 std::ostream& operator<<(std::ostream& os, const NpuConfig& config);
 
-// The policy of the attention mask.
-enum class AttentionMaskPolicy {
-  // All tokens are causal.
-  kCausal = 0,
-  // All tokens are bidirectional.
-  kBidirectional = 1,
-  // Only vision tokens are bidirectional, other tokens are causal.
-  kVisionBidirectional = 2,
-};
+// Key-value configuration for dynamically registered custom executor backends.
+// Unlike built-in backend configs, `CustomBackendConfig` starts empty so
+// user-specified options are forwarded directly to the custom backend without
+// intermediate core overrides.
+struct CustomBackendConfig {
+  absl::flat_hash_map<std::string, std::string> options;
 
-// Settings for the attention mask.
-struct AttentionMaskSettings {
-  // TODO(b/527108132): Read attention mask policies from the ExecutorMetadata.
-  // The policy of the attention mask.
-  // Note: If the text decoder tflite model only expects one attention mask as
-  // input, this policy will be used, and such model might apply local attention
-  // mask inside tflite graph. If the text decoder tflite model expects two
-  // attention mask inputs, global_mask and local_mask, this policy will be used
-  // as the global attention mask, and the local attention mask will be
-  // determined by the local_attention_mask_policy. If
-  // local_attention_mask_policy is not set, it will be the same as the global
-  // attention mask policy.
-  AttentionMaskPolicy attention_mask_policy = AttentionMaskPolicy::kCausal;
-  // The policy of the local attention mask. Not all models have local attention
-  // mask. If not set, attention mask will be used as the local attentio mask.
-  std::optional<AttentionMaskPolicy> local_attention_mask_policy = std::nullopt;
-  // The sliding window size of the local attention mask. If not set, local
-  // attention mask will be full attention.
-  std::optional<int> sliding_window_size = std::nullopt;
+  void SetOption(absl::string_view key, absl::string_view value) {
+    options[std::string(key)] = std::string(value);
+  }
+
+  std::optional<absl::string_view> GetOption(absl::string_view key) const {
+    auto it = options.find(key);
+    if (it == options.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  // Parses "key=value" entries and inserts them into `options`.
+  absl::Status SetOptionsFromStrings(
+      const std::vector<std::string>& key_value_pairs);
 };
-bool operator==(const AttentionMaskSettings& lhs,
-                const AttentionMaskSettings& rhs);
-std::ostream& operator<<(std::ostream& os, const AttentionMaskPolicy& policy);
-std::ostream& operator<<(std::ostream& os,
-                         const AttentionMaskSettings& settings);
+std::ostream& operator<<(std::ostream& os, const CustomBackendConfig& config);
 
 // Optional advanced settings for the LLM executor.
 struct AdvancedSettings {
@@ -209,10 +237,16 @@ struct AdvancedSettings {
   // prefill_batch_sizes above with best match which means, a subgraph of
   // prefill will be chosen to have the smallest magic number greater than or
   // equal to the given prefill batch size.
-  // The numbers that replaced magic numbers must be less than magic numbers.
+  // By default, replacements must be less than their magic numbers.
   // Otherwise, default values less than magic numbers will be used that are
   // chosen by some heuristics.
   bool configure_magic_numbers = true;
+
+  // Experimental: allow max_num_tokens_ to exceed the exported context magic
+  // number. Only the context dimension may grow; prefill and decode batch
+  // limits still apply. The caller must ensure the model supports the requested
+  // positions. LiteRT rejects expansion of undersized constant buffers.
+  bool allow_context_length_expansion = false;
 
   // Whether to verify magic numbers when the model contains magic numbers and
   // test signatures.
@@ -261,6 +295,12 @@ struct AdvancedSettings {
   // Number of threads for WebGPU kernel shader compilation. -1 means it's
   // determined by the runtime.
   int num_threads_to_compile = -1;
+  // Number of future steps for which the GPU backend (WebGPU or Vulkan)
+  // encodes command buffers ahead of time. -1 uses the LiteRT-LM default
+  // (currently 2, see CreateCompilationOptions). 0 disables the preparation,
+  // which avoids redundant encoding when other inference contexts dispatch on
+  // the same GPU environment between steps (e.g. streaming ASR).
+  int num_steps_of_command_buffer_preparations = -1;
 
   // If true, the executor will convert weights on GPU.
   // It is not supported by the all backends so this flag is ignored when using
@@ -315,8 +355,15 @@ struct AdvancedSettings {
   // (most OSS models), we would set this flag to true to ensure smooth UI.
   std::optional<bool> gpu_context_low_priority;
 
-  // If true, the executor enables speculative decoding.
-  bool enable_speculative_decoding = false;
+  // Deprecated: set the speculative decoding mode with
+  // `EngineSettings::SetSpeculativeDecodingConfig()` (or
+  // `LlmExecutorSettings::SetSpeculativeDecodingConfig()`) instead. Read only
+  // when that config sets no mode: true is equivalent to
+  // `SpeculativeDecodingMode::kOn` and false to
+  // `SpeculativeDecodingMode::kOff`.
+  [[deprecated(
+      "Use EngineSettings::SetSpeculativeDecodingConfig() instead.")]] bool
+      enable_speculative_decoding = false;
 
   // If true, the executor disables delegate clustering. Can be useful for cases
   // where the default model delegate partitioning is not optimal.
@@ -340,44 +387,24 @@ struct AdvancedSettings {
   // to true if they want to ensure the quality of the decoded output.
   bool error_on_invalid_sampled_token_id = false;
 
-  bool operator==(const AdvancedSettings& other) const {
-    return prefill_batch_sizes == other.prefill_batch_sizes &&
-           num_output_candidates == other.num_output_candidates &&
-           configure_magic_numbers == other.configure_magic_numbers &&
-           verify_magic_numbers == other.verify_magic_numbers &&
-           clear_kv_cache_before_prefill ==
-               other.clear_kv_cache_before_prefill &&
-           num_logits_to_print_after_decode ==
-               other.num_logits_to_print_after_decode &&
-           gpu_madvise_original_shared_tensors ==
-               other.gpu_madvise_original_shared_tensors &&
-           gpu_enable_metal_residency_set ==
-               other.gpu_enable_metal_residency_set &&
-           is_benchmark == other.is_benchmark &&
-           enable_profiling == other.enable_profiling &&
-           preferred_device_substr == other.preferred_device_substr &&
-           num_threads_to_upload == other.num_threads_to_upload &&
-           num_threads_to_compile == other.num_threads_to_compile &&
-           convert_weights_on_gpu == other.convert_weights_on_gpu &&
-           wait_for_weights_conversion_complete_in_benchmark ==
-               other.wait_for_weights_conversion_complete_in_benchmark &&
-           optimize_shader_compilation == other.optimize_shader_compilation &&
-           cache_compiled_shaders_only == other.cache_compiled_shaders_only &&
-           share_constant_tensors == other.share_constant_tensors &&
-           sampler_handles_input == other.sampler_handles_input &&
-           allow_src_quantized_fc_conv_ops ==
-               other.allow_src_quantized_fc_conv_ops &&
-           hint_waiting_for_completion == other.hint_waiting_for_completion &&
-           gpu_context_low_priority == other.gpu_context_low_priority &&
-           enable_speculative_decoding == other.enable_speculative_decoding &&
-           disable_delegate_clustering == other.disable_delegate_clustering &&
-           hint_kernel_batch_size == other.hint_kernel_batch_size &&
-           error_on_invalid_sampled_token_id ==
-               other.error_on_invalid_sampled_token_id;
-  }
+  // Diagnostic override of the adaptive speculative decoding policy
+  // configuration, for tuning and benchmarking. If unset, the policy uses the
+  // `MtpGatingConfig` defaults.
+  std::optional<MtpGatingConfig> mtp_gating_config;
+
+  bool operator==(const AdvancedSettings& other) const = default;
 };
 std::ostream& operator<<(std::ostream& os, const AdvancedSettings& settings);
 
+// Default maximum number of images per prefill when vision is enabled and the
+// application does not set max_num_images. Backends that need a fixed-size
+// media embedding cache (e.g. GPU_ARTISAN) split a prefill with more images
+// into multiple prefills.
+inline constexpr uint32_t kDefaultMaxNumImages = 4;
+
+namespace proto {
+class LlmNpuExecutorMetadata;
+}  // namespace proto
 // Settings for the LLM executor.
 //
 // This class holds the settings for the LLM executor, including the
@@ -407,6 +434,9 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   uint32_t GetLoraRank() const { return lora_rank_; }
   void SetLoraRank(uint32_t lora_rank) { lora_rank_ = lora_rank; }
 
+  int32_t GetPadTokenId() const { return pad_token_id_; }
+  void SetPadTokenId(int32_t pad_token_id) { pad_token_id_ = pad_token_id; }
+
   template <typename T>
   absl::StatusOr<const T> GetBackendConfig() const {
     if (std::holds_alternative<T>(backend_config_)) {
@@ -423,11 +453,39 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
     return absl::InvalidArgumentError("Backend config is not valid.");
   }
 
-  void SetBackendConfig(const std::variant<GpuArtisanConfig, GpuConfig,
-                                           CpuConfig, NpuConfig>& config) {
+  void SetBackendConfig(
+      const std::variant<GpuArtisanConfig, GpuConfig, CpuConfig, NpuConfig,
+                         CustomBackendConfig>& config) {
     backend_config_ = config;
   }
 
+  // Validates that `key` is prefixed with `<backend>.<option>` matching this
+  // executor's `GetBackend()`, strips the `<backend>.` prefix, and stores the
+  // unqualified `<option>` in `CustomBackendConfig`. Returns
+  // `InvalidArgumentError` if this `LlmExecutorSettings` is not configured for
+  // a custom backend, if `key` is not in `<backend>.<option>` format, or if
+  // `<backend>` does not match `GetBackend()`.
+  absl::Status SetCustomBackendOption(absl::string_view key,
+                                      absl::string_view value);
+
+  // Parses "<backend>.<option>=<value>" entries and applies them via
+  // `SetCustomBackendOption`.
+  absl::Status SetCustomBackendOptionsFromStrings(
+      const std::vector<std::string>& key_value_pairs);
+
+  // Returns the value for `key` if `backend_config_` holds
+  // `CustomBackendConfig` and contains `key` (supports both unqualified
+  // `<option>` and `<backend>.<option>` lookup).
+  std::optional<absl::string_view> GetCustomBackendOption(
+      absl::string_view key) const;
+
+  // Fills NPU options that are unset (std::nullopt) in the NpuConfig with the
+  // corresponding values from the model's NPU executor metadata. Options that
+  // were explicitly set by the user always take precedence. Fields that are
+  // absent from the metadata are left unchanged. Returns FailedPrecondition if
+  // the backend config is not an NpuConfig.
+  absl::Status ResolveNpuSettings(
+      const proto::LlmNpuExecutorMetadata& metadata);
   Backend GetSamplerBackend() const { return sampler_backend_; }
   void SetSamplerBackend(Backend sampler_backend) {
     sampler_backend_ = sampler_backend;
@@ -440,13 +498,21 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
     advanced_settings_ = advanced_settings;
   }
 
-  const AttentionMaskSettings& GetAttentionMaskSettings() const {
-    return attention_mask_settings_;
+  // Default speculative decoding (MTP) configuration of the engine. See
+  // `EngineSettings::SetSpeculativeDecodingConfig()`.
+  const SpeculativeDecodingConfig& GetSpeculativeDecodingConfig() const {
+    return speculative_decoding_config_;
   }
-  void SetAttentionMaskSettings(
-      const AttentionMaskSettings& attention_mask_settings) {
-    attention_mask_settings_ = attention_mask_settings;
+  void SetSpeculativeDecodingConfig(
+      const SpeculativeDecodingConfig& speculative_decoding_config) {
+    speculative_decoding_config_ = speculative_decoding_config;
   }
+
+  // Returns the engine's speculative decoding mode: the mode of
+  // `GetSpeculativeDecodingConfig()` if set, otherwise `kOn` if the deprecated
+  // `AdvancedSettings::enable_speculative_decoding` is true, otherwise `kOff`.
+  // The MTP drafter is loaded at creation unless this is `kOff`.
+  SpeculativeDecodingMode GetEffectiveSpeculativeDecodingMode() const;
 
   absl::Status SetSupportedLoraRanks(const std::vector<uint32_t>& lora_ranks) {
     if (std::holds_alternative<GpuArtisanConfig>(backend_config_)) {
@@ -463,6 +529,14 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
     return absl::OkStatus();
   }
 
+  // Selected signatures APIs.
+  const std::vector<std::string>& GetSelectedSignatures() const {
+    return selected_signatures_;
+  }
+  void SetSelectedSignatures(std::vector<std::string> selected_signatures) {
+    selected_signatures_ = std::move(selected_signatures);
+  }
+
  private:
   explicit LlmExecutorSettings(ModelAssets model_assets)
       : ExecutorSettingsBase(std::move(model_assets)) {}
@@ -471,14 +545,20 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   // the size of the kv-cache.
   uint32_t max_num_tokens_;
 
-  // Maximum number of images the model can handle.
-  uint32_t max_num_images_;
+  // Maximum number of images per prefill the model can handle. 0 means image
+  // input is disabled; EngineSettings::CreateDefault() resets it to
+  // kDefaultMaxNumImages when vision is enabled.
+  uint32_t max_num_images_ = kDefaultMaxNumImages;
 
   // LoRA rank. 0 means LoRA is disabled.
   uint32_t lora_rank_ = 0;
 
+  // The pad token id.
+  int32_t pad_token_id_ = -1;
+
   // Backend specific config.
-  std::variant<GpuArtisanConfig, GpuConfig, CpuConfig, NpuConfig>
+  std::variant<GpuArtisanConfig, GpuConfig, CpuConfig, NpuConfig,
+               CustomBackendConfig>
       backend_config_;
 
   // Backend to use for sampling.
@@ -487,8 +567,10 @@ class LlmExecutorSettings : public ExecutorSettingsBase {
   // Optional advanced settings.
   std::optional<AdvancedSettings> advanced_settings_;
 
-  // Settings for the attention mask.
-  AttentionMaskSettings attention_mask_settings_ = AttentionMaskSettings();
+  // Default speculative decoding configuration of the engine.
+  SpeculativeDecodingConfig speculative_decoding_config_;
+
+  std::vector<std::string> selected_signatures_;
 
   // Declare the output stream operator as a friend such that it can be used
   // to print the LlmExecutorSettings private member.

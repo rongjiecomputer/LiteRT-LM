@@ -28,7 +28,7 @@ cc_library(
     name = "convert_tensor_buffer",
     hdrs = ["convert_tensor_buffer.h"],
     deps = [
-        "@litert//support/util:convert_tensor_buffer",
+        "//support/util:convert_tensor_buffer",
     ],
 )
 
@@ -45,6 +45,33 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "streamed_weights_uploader",
+    srcs = ["streamed_weights_uploader.cc"],
+    hdrs = ["streamed_weights_uploader.h"],
+    deps = [
+        ":data_stream",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_options",
+        "@litert//weight_loader:external_weight_loader",
+    ] + select({
+        "//conditions:default": [],
+    }),
+)
+
+cc_test(
+    name = "streamed_weights_uploader_test",
+    srcs = ["streamed_weights_uploader_test.cc"],
+    deps = [
+        ":data_stream",
+        ":streamed_weights_uploader",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@litert//litert/cc:litert_options",
+    ],
+)
+
 cc_test(
     name = "data_stream_test",
     srcs = ["data_stream_test.cc"],
@@ -55,6 +82,73 @@ cc_test(
         ":test_utils",
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
+    name = "safetensors_util",
+    srcs = ["safetensors_util.cc"],
+    hdrs = ["safetensors_util.h"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings:string_view",
+        "@nlohmann_json//:json",
+        "@litert//litert/cc:litert_element_type",
+    ],
+)
+
+cc_test(
+    name = "safetensors_util_test",
+    srcs = ["safetensors_util_test.cc"],
+    deps = [
+        ":safetensors_util",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@nlohmann_json//:json",
+        "@litert//litert/cc:litert_element_type",
+    ],
+)
+
+cc_library(
+    name = "runtime_debugger",
+    srcs = ["runtime_debugger.cc"],
+    hdrs = ["runtime_debugger.h"],
+    deps = [
+        ":safetensors_util",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@nlohmann_json//:json",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "//runtime/engine:io_types",
+        "//runtime/executor:llm_litert_compiled_model_cache_utils",
+        "//runtime/executor:llm_litert_compiled_model_executor",
+    ],
+)
+
+cc_test(
+    name = "runtime_debugger_test",
+    srcs = ["runtime_debugger_test.cc"],
+    deps = [
+        ":runtime_debugger",
+        ":test_utils",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_element_type",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "@litert//litert/test:matchers",
+        "//runtime/engine:io_types",
     ],
 )
 
@@ -73,7 +167,6 @@ cc_library(
         "@litert//litert/cc:litert_expected",
         "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_tensor_buffer",
-        "@litert//tflite/types:half",
     ],
 )
 
@@ -222,7 +315,7 @@ cc_library(
     name = "litert_status_util",
     hdrs = ["status_macros.h"],
     deps = [
-        "@litert//support/util:litert_status_util",
+        "//support/util:litert_status_util",
     ],
 )
 
@@ -275,14 +368,47 @@ cc_library(
     srcs = ["tensor_buffer_util.cc"],
     hdrs = ["tensor_buffer_util.h"],
     deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_layout",
         "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
         "@litert//litert/cc:litert_tensor_buffer_types",
     ],
+)
+
+# TODO: b/582556349 - Remove once LiteRT provides a TensorBuffer device copy API;
+# use that API from `:tensor_buffer_util` instead.
+cc_library(
+    name = "webgpu_tensor_buffer_copy",
+    srcs = ["webgpu_tensor_buffer_copy.cc"],
+    hdrs = ["webgpu_tensor_buffer_copy.h"],
+    deps = [
+        ":tensor_buffer_util",
+        "//runtime/components:webgpu_dawn_shared_lib",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@ml_drift//ml_drift/webgpu:spatial_tensor",
+        "@ml_drift//ml_drift/webgpu:webgpu_headers",
+        "@litert//litert/cc:litert_any",
+        "@litert//litert/c:litert_common",
+        "@litert//litert/cc:litert_environment_api",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_event",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+    ],
+    alwayslink = 1,
 )
 
 cc_test(
@@ -292,13 +418,97 @@ cc_test(
     deps = [
         ":convert_tensor_buffer",
         ":tensor_buffer_util",
+        ":test_utils",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_element_type",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_layout",
         "@litert//litert/cc:litert_ranked_tensor_type",
         "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
         "@litert//litert/test:matchers",
+    ],
+)
+
+cc_test(
+    name = "webgpu_tensor_buffer_copy_test",
+    srcs = ["webgpu_tensor_buffer_copy_test.cc"],
+    tags = [
+        "noandroid",
+        "noios",
+        "nomsan",
+        "notsan",
+        "requires-mac-inputs:hard",
+    ],
+    # Links the static WebGPU accelerator, which does not register with
+    # libLiteRt.so/.dylib under litert_runtime_link_mode=dynamic.
+    target_compatible_with = select({
+        "@litert//litert:litert_runtime_link_mode_dynamic": [
+            "@platforms//:incompatible",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":tensor_buffer_util",
+        ":test_utils",
+        ":webgpu_tensor_buffer_copy",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@ml_drift//ml_drift/webgpu:environment",
+        "@ml_drift//ml_drift/webgpu:webgpu_headers",
+        "@litert//litert/c:litert_event_type",
+        "@litert//litert/cc:litert_any",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_event",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "@litert//litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator",  # buildcleaner: keep
+        "@litert//litert/test:matchers",
+    ],
+)
+
+cc_test(
+    name = "webgpu_tensor_buffer_copy_gpu_test",
+    srcs = ["webgpu_tensor_buffer_copy_gpu_test.cc"],
+    # Requires a real GPU and a statically linked WebGPU accelerator, so it is
+    # excluded from wildcard / OSS presubmit runs (e.g. OSS Presubmit-Mac with
+    # litert_runtime_link_mode=dynamic); run it explicitly on a GPU machine.
+    tags = [
+        "manual",
+        "noasan",
+        "nomsan",
+        "nopresubmit",
+        "notsan",
+        "nowindows",
+        "requires-gpu-sm90-full",
+    ],
+    deps = [
+        ":tensor_buffer_util",
+        ":test_utils",
+        ":webgpu_tensor_buffer_copy",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@ml_drift//ml_drift/webgpu:environment",
+        "@litert//litert/c:litert_event_type",
+        "@litert//litert/cc:litert_any",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_event",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/cc:litert_tensor_buffer_types",
+        "@litert//litert/test:matchers",
+        "//runtime/executor:default_gpu_accelerator",
     ],
 )
 
@@ -306,7 +516,7 @@ cc_library(
     name = "memory_mapped_file",
     hdrs = ["memory_mapped_file.h"],
     deps = [
-        "@litert//support/util:memory_mapped_file",
+        "//support/util:memory_mapped_file",
     ],
 )
 
@@ -314,7 +524,7 @@ cc_library(
     name = "scoped_file",
     hdrs = ["scoped_file.h"],
     deps = [
-        "@litert//support/util:scoped_file",
+        "//support/util:scoped_file",
     ],
 )
 
@@ -366,7 +576,6 @@ cc_library(
     srcs = ["zip_utils.cc"],
     hdrs = ["zip_utils.h"],
     deps = [
-        ":external_file_cc_proto",
         ":litert_status_util",
         ":zip_readonly_mem_file",
         "@com_google_absl//absl/cleanup",
@@ -399,7 +608,27 @@ cc_library(
     testonly = 1,
     hdrs = ["test_utils.h"],
     deps = [
-        "@litert//support/util:test_utils",
+        "//support/util:test_utils",
+    ],
+)
+
+cc_library(
+    name = "nvidia_dispatch_library",
+    hdrs = ["nvidia_dispatch_library.h"],
+    deps = [
+        ":file_util",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "nvidia_dispatch_library_test",
+    srcs = ["nvidia_dispatch_library_test.cc"],
+    deps = [
+        ":nvidia_dispatch_library",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -408,24 +637,36 @@ cc_library(
     srcs = ["litert_util.cc"],
     hdrs = ["litert_util.h"],
     deps = [
+        ":litert_lm_loader",
         ":logging",
+        ":nvidia_dispatch_library",
+        ":scoped_file",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_environment_options",
         "@litert//litert/cc:litert_macros",
         "//runtime/components:model_resources",
+        "//runtime/engine:embedding_engine_settings",
         "//runtime/engine:engine_settings",
+        "//runtime/executor:audio_executor_settings",
         "//runtime/executor:executor_settings_base",
         "//runtime/executor:magic_number_configs_helper",
+        "//runtime/executor:vision_executor_settings",
+        "//runtime/proto:llm_metadata_cc_proto",
+        "//schema/core:litertlm_header_schema",
     ],
 )
 
 cc_test(
     name = "litert_util_test",
     srcs = ["litert_util_test.cc"],
-    data = ["//runtime/testdata"],
+    data = [
+        "//runtime/testdata",
+    ],
     deps = [
         ":litert_util",
         ":scoped_file",
@@ -434,12 +675,17 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@litert//litert/cc:litert_common",
         "@litert//litert/cc:litert_environment",
         "@litert//litert/cc:litert_environment_options",
+        "@litert//litert/cc:litert_macros",
         "@litert//litert/cc:litert_model",
         "//runtime/components:model_resources",
+        "//runtime/engine:embedding_engine_settings",
         "//runtime/engine:engine_settings",
         "//runtime/executor:executor_settings_base",
+        "//runtime/executor:llm_executor_settings",
+        "//runtime/proto:llm_metadata_cc_proto",
     ],
 )
 
@@ -451,6 +697,8 @@ cc_library(
         ":litert_status_util",
         ":memory_mapped_file",
         ":scoped_file",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/hash",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/memory",
@@ -463,6 +711,9 @@ cc_library(
         "@com_google_absl//absl/synchronization",
         "@litert//litert/cc:litert_buffer_ref",
         "//runtime/components:model_resources",
+        "//runtime/proto:any2any_metadata_cc_proto",
+        "//runtime/proto:embedding_metadata_cc_proto",
+        "//runtime/proto:llm_metadata_cc_proto",
         "//schema/core:litertlm_header_schema",
         "//schema/core:litertlm_read",
     ],
@@ -482,8 +733,10 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@litert//litert/cc:litert_buffer_ref",
         "//runtime/components:model_resources",
+        "//runtime/proto:llm_metadata_cc_proto",
         "//schema/core:litertlm_header_schema",
         "//schema/core:litertlm_read",
     ],
@@ -501,6 +754,8 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "//runtime/components:model_resources",
+        "//runtime/proto:llm_metadata_cc_proto",
         "//schema/core:litertlm_header_schema",
     ],
 )
@@ -576,11 +831,19 @@ cc_library(
         ":litert_status_util",
         ":memory_mapped_file",
         ":scoped_file",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@litert//litert/cc:litert_buffer_ref",
+        "@litert//litert/cc:litert_compiled_model",
+        "@litert//litert/cc:litert_layout",
+        "@litert//litert/cc:litert_macros",
+        "@litert//litert/cc:litert_ranked_tensor_type",
+        "@litert//litert/cc:litert_tensor_buffer",
         "@com_googlesource_code_re2//:re2",
     ],
 )
@@ -588,14 +851,24 @@ cc_library(
 cc_test(
     name = "lora_util_test",
     srcs = ["lora_util_test.cc"],
+    data = ["//runtime/testdata:checksum_fake_lm_models"],
     deps = [
         ":lora_util",
         ":memory_mapped_file",
         ":scoped_file",
         ":test_utils",
         "@com_google_googletest//:gtest_main",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@litert//litert/cc:litert_common",
+        "@litert//litert/cc:litert_compiled_model",
+        "@litert//litert/cc:litert_environment",
+        "@litert//litert/cc:litert_options",
+        "@litert//litert/cc:litert_tensor_buffer",
+        "@litert//litert/test:matchers",
     ],
 )
 
@@ -609,10 +882,10 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@litert//support/tokenizer",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:llm_model_type_cc_proto",
         "//runtime/proto:token_cc_proto",
+        "//support/tokenizer",
     ],
 )
 
@@ -625,10 +898,11 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
-        "@litert//support/tokenizer",
+        "@com_google_absl//absl/types:span",
         "//runtime/components:prompt_template",
         "//runtime/proto:llm_metadata_cc_proto",
         "//runtime/proto:llm_model_type_cc_proto",
+        "//support/tokenizer",
     ],
 )
 

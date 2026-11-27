@@ -64,30 +64,56 @@ export type ContentPart = TextContentPart|ImageContentPart|AudioContentPart|
 /**
  * Text content part of a message.
  */
-export interface TextContentPart {
+export declare interface TextContentPart {
   type: 'text';
   text: string;
   [key: string]: JsonValue|undefined;
 }
 
 /**
- * Image content part of a message.
- *
- * This is a placeholder. Images are not supported in JS yet.
+ * Supported MIME types for image input.
  */
-export interface ImageContentPart {
+export const SUPPORTED_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/bmp',
+  'image/gif',
+  'image/x-tga',
+  'image/vnd.adobe.photoshop',
+  'image/vnd.radiance',
+  'image/x-portable-pixmap',
+  'image/x-portable-graymap',
+]);
+
+/**
+ * Supported MIME types for audio input.
+ */
+export const SUPPORTED_AUDIO_MIME_TYPES: ReadonlySet<string> = new Set([
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/mp3',
+  'audio/mpeg',
+  'audio/flac',
+  'audio/x-flac',
+]);
+
+/**
+ * Image content part of a message.
+ */
+export declare interface ImageContentPart {
   type: 'image';
-  [key: string]: JsonValue|undefined;
+  // 'string' is base64 encoded
+  data: Uint8Array | ArrayBuffer | string | Blob;
 }
 
 /**
  * Audio content part of a message.
- *
- * This is a placeholder. Audio is not supported in JS yet.
  */
-export interface AudioContentPart {
+export declare interface AudioContentPart {
   type: 'audio';
-  [key: string]: JsonValue|undefined;
+  // 'string' is base64 encoded
+  data: Uint8Array | ArrayBuffer | string | Blob;
 }
 
 /**
@@ -138,13 +164,41 @@ export declare interface Message {
   content?: string|ContentPart[];
   channels?: Record<string, string>;
   tool_calls?: ToolCall[];
-  [key: string]: JsonValue|undefined;
+  /**
+   * Set only on the message that ends a turn: the response of `sendMessage`,
+   * or the last element of a `sendMessageStreaming` stream, which has no
+   * content. It's how callers detect the end of a turn:
+   *
+   * - 'stop': the model finished its response, or the response reached
+   *   `SessionConfig.maxOutputTokens`.
+   * - 'max_tokens': the conversation filled the engine's context window
+   *   (`mainExecutorSettings.maxNumTokens`), which cut the response off.
+   * - 'appended': the message was appended without a response.
+   */
+  finish_reason?: 'stop'|'max_tokens'|'appended';
+  /**
+   * The executor stats of the turn, set next to `finish_reason`, or null if the
+   * turn has none.
+   */
+  executor_stats?: ExecutorStats|null;
+  [key: string]: JsonValue|ContentPart[]|ExecutorStats|undefined;
 }
 
 /**
  * Types that can be used as a Message in the conversation.
  */
 export type MessageLike = string|Message;
+
+/** Executor stats of a turn. */
+export declare interface ExecutorStats {
+  readonly module_name?: string;
+  /** Counters, e.g. `plain_steps` or `mtp_num_accepted_tokens`. */
+  readonly metrics?: Readonly<Record<string, number>>;
+  /** Latencies in whole microseconds. */
+  readonly latencies_us?: Readonly<Record<string, number>>;
+  /** Stats of submodules. */
+  readonly substats?: readonly ExecutorStats[];
+}
 
 /**
  * Preface is the initial messages, tools and extra context for the
@@ -171,8 +225,17 @@ export declare interface Preface {
 export declare interface ConversationConfig {
   sessionConfig?: SessionConfig;
   preface?: Preface;
+  /** Whether constrained decoding is enabled. Defaults to `false`. */
   enableConstrainedDecoding?: boolean;
+  /**
+   * Whether to prefill the preface when the conversation is created. Defaults
+   * to `false`.
+   */
   prefillPrefaceOnInit?: boolean;
+  /**
+   * Whether channel content (e.g. thinking/reasoning tokens) is stripped from
+   * the KV cache after each turn. Defaults to `true`.
+   */
   filterChannelContentFromKvCache?: boolean;
   // TODO: b/477709280 - Add support for custom channel arrays.
 }

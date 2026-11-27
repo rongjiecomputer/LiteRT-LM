@@ -26,13 +26,16 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "runtime/conversation/end_of_turn.h"
 #include "runtime/conversation/io_types.h"
 #include "runtime/conversation/model_data_processor/config_registry.h"
 #include "runtime/conversation/model_data_processor/gemma3_data_processor.h"
 #include "runtime/conversation/model_data_processor/gemma3_data_processor_config.h"
 #include "runtime/engine/io_types.h"
-#include "runtime/util/test_utils.h"  // NOLINT
+#include "runtime/executor/executor_stats.h"
+#include "runtime/util/test_utils.h"  // IWYU pragma: keep
 
 namespace litert::lm {
 namespace {
@@ -53,20 +56,28 @@ nlohmann::ordered_json ChannelMessage(absl::string_view text,
   nlohmann::ordered_json message;
   message["role"] = "assistant";
   message["channels"] = {{channel_name, text}};
+  if (channel_name == "thought") {
+    message["reasoning_content"] = text;
+  }
   return message;
 }
 
+// Returns a callback that appends content chunks to `output`, and on the end of
+// the turn sets `done` and, if given, `end_of_turn`.
 absl::AnyInvocable<void(absl::StatusOr<Message>)> CreateUserMessageCallback(
     std::vector<nlohmann::ordered_json>& output, bool& done,
-    absl::Status& status) {
-  return [&](absl::StatusOr<Message> message) {
+    absl::Status& status, Message* end_of_turn = nullptr) {
+  return [&, end_of_turn](absl::StatusOr<Message> message) {
     if (!message.ok()) {
       done = true;
       status = message.status();
       return;
     }
-    if (message->is_null()) {
+    if (IsEndOfTurnMessage(*message)) {
       done = true;
+      if (end_of_turn != nullptr) {
+        *end_of_turn = *std::move(message);
+      }
     } else {
       output.push_back(*message);
     }
@@ -99,7 +110,9 @@ class InternalCallbackTest : public testing::Test {
 };
 
 TEST_F(InternalCallbackTest, OnDone) {
-  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  Message end_of_turn;
+  auto user_callback =
+      CreateUserMessageCallback(output_, done_, status_, &end_of_turn);
   auto callback =
       CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
                              std::move(user_callback));
@@ -109,6 +122,28 @@ TEST_F(InternalCallbackTest, OnDone) {
   EXPECT_THAT(output_, IsEmpty());
   EXPECT_TRUE(done_);
   EXPECT_OK(status_);
+  EXPECT_EQ(end_of_turn,
+            CreateEndOfTurnMessage(FinishReason::kStop, std::nullopt));
+}
+
+TEST_F(InternalCallbackTest, OnDoneWithExecutorStats) {
+  Message end_of_turn;
+  auto user_callback =
+      CreateUserMessageCallback(output_, done_, status_, &end_of_turn);
+  auto callback =
+      CreateInternalCallback(*model_data_processor_, processor_args_, channels_,
+                             std::move(user_callback));
+  ExecutorStats stats{.module_name = "LLM"};
+  stats.AccumulatePlainStep(absl::Microseconds(10));
+  Responses done(TaskState::kDone);
+  done.SetExecutorStats(stats);
+
+  callback(Responses(TaskState::kProcessing, {"Hello"}));
+  callback(std::move(done));
+
+  EXPECT_THAT(output_, ElementsAre(TextMessage("Hello")));
+  EXPECT_OK(status_);
+  EXPECT_EQ(end_of_turn, CreateEndOfTurnMessage(FinishReason::kStop, stats));
 }
 
 TEST_F(InternalCallbackTest, OnError) {
@@ -759,7 +794,8 @@ TEST_F(InternalCallbackChannelTest, ChannelStreamWithCompleteMessageCallback) {
                 "content": [{"type": "text", "text": "Hello World!"}],
                 "channels": {
                   "thought": "I am thinking"
-                }
+                },
+                "reasoning_content": "I am thinking"
               })json")));
 }
 
@@ -785,6 +821,8 @@ TEST_F(InternalCallbackChannelTest,
   EXPECT_TRUE(final_done);
   EXPECT_TRUE(final_message.contains("channels"));
   EXPECT_EQ(final_message["channels"]["thought"], "I am thinking");
+  EXPECT_TRUE(final_message.contains("reasoning_content"));
+  EXPECT_EQ(final_message["reasoning_content"], "I am thinking");
 }
 
 TEST_F(InternalCallbackChannelTest, OpenChannelAtStartNoEndTag) {
@@ -815,6 +853,35 @@ TEST_F(InternalCallbackChannelTest, OpenChannelAtStartWithEndTag) {
                                    TextMessage(" world")));
 }
 
+TEST_F(InternalCallbackChannelTest, CustomReasoningChannelName) {
+  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  Message final_message;
+  bool final_done = false;
+  auto complete_message_callback = [&](const Message& message) {
+    final_message = message;
+    final_done = true;
+  };
+
+  std::vector<Channel> reasoning_channels = {
+      {"reasoning", "<|channel>reasoning\n", "<channel|>",
+       /*is_reasoning_channel=*/true}};
+
+  auto callback = CreateInternalCallback(
+      *model_data_processor_, processor_args_, reasoning_channels,
+      std::move(user_callback), /*cancel_callback=*/nullptr,
+      std::move(complete_message_callback));
+
+  callback(Responses(TaskState::kProcessing, {"<|channel>reasoning\n"}));
+  callback(Responses(TaskState::kProcessing, {"I am thinking"}));
+  callback(Responses(TaskState::kDone));
+
+  EXPECT_TRUE(final_done);
+  EXPECT_TRUE(final_message.contains("channels"));
+  EXPECT_EQ(final_message["channels"]["reasoning"], "I am thinking");
+  EXPECT_TRUE(final_message.contains("reasoning_content"));
+  EXPECT_EQ(final_message["reasoning_content"], "I am thinking");
+}
+
 TEST_F(InternalCallbackTest, MaxNumTokensReachedReturnsError) {
   auto user_callback = CreateUserMessageCallback(output_, done_, status_);
   bool cancel_called = false;
@@ -840,7 +907,9 @@ TEST_F(InternalCallbackTest, MaxNumTokensReachedReturnsError) {
 }
 
 TEST_F(InternalCallbackTest, MaxNumTokensReachedTreatedAsDoneWhenFlagIsFalse) {
-  auto user_callback = CreateUserMessageCallback(output_, done_, status_);
+  Message end_of_turn;
+  auto user_callback =
+      CreateUserMessageCallback(output_, done_, status_, &end_of_turn);
   bool cancel_called = false;
   auto cancel_callback = [&]() { cancel_called = true; };
   Message final_message;
@@ -867,6 +936,8 @@ TEST_F(InternalCallbackTest, MaxNumTokensReachedTreatedAsDoneWhenFlagIsFalse) {
                 "role": "assistant",
                 "content": [{"type": "text", "text": "Hello"}]
               })json")));
+  EXPECT_EQ(end_of_turn,
+            CreateEndOfTurnMessage(FinishReason::kMaxTokens, std::nullopt));
 }
 
 }  // namespace

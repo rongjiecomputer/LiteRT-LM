@@ -22,6 +22,12 @@ namespace litert::lm {
 
 // Config for LFM2DataProcessor.
 struct Lfm2DataProcessorConfig {
+  // Code fence start and end delimiters enclosing tool call blocks (matching
+  // ModelDataProcessor::CodeFenceStart/End and ParseTextAndToolCalls).
+  std::string code_fence_start = "<|tool_call_start|>";
+  std::string code_fence_end = "<|tool_call_end|>";
+  bool escape_fence_strings = true;
+
   // The string for beginning of image token.
   std::string boi_token = "<|image_start|>";
   // The string for end of image token.
@@ -49,7 +55,11 @@ struct Lfm2DataProcessorConfig {
   float normalization_rescale_factor = 1.0f / 255.0f;
 };
 
-struct Lfm2DataProcessorArguments {};
+struct Lfm2DataProcessorArguments {
+  // Whether to only dry run the media preprocessing, to count the tokens the
+  // input consumes. See ModelDataProcessor::WithDryRun().
+  bool dry_run = false;
+};
 
 }  // namespace litert::lm
 

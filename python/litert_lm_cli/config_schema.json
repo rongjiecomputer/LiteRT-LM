@@ -46,7 +46,8 @@
         "max_num_tokens": {
           "type": "integer",
           "minimum": 1,
-          "$comment": "Added in version 0.15.0"
+          "description": "Maximum number of tokens for the KV cache (for LLM models) or maximum input token length (max_input_length, for embedding models).",
+          "$comment": "Added in version 0.15.0; propagated as max_input_length for embedding models in version 0.20.0"
         },
         "temperature": {
           "type": "number",
@@ -73,9 +74,21 @@
           "minimum": 1,
           "$comment": "Added in version 0.15.0"
         },
+        "head_chunked_attention_mib": {
+          "type": "integer",
+          "$comment": "Added in version 0.20.0"
+        },
+        "kv_cache_type": {
+          "type": "string",
+          "enum": ["DEFAULT", "INT8", "default", "int8"],
+          "$comment": "Added in version 0.20.0"
+        },
         "speculative_decoding": {
-          "type": "boolean",
-          "$comment": "Added in version 0.15.0"
+          "oneOf": [
+            {"type": "string", "enum": ["on", "off", "adaptive"]},
+            {"type": "boolean", "$comment": "Deprecated: true is on, false is off."}
+          ],
+          "$comment": "Added in version 0.15.0; on/off/adaptive added in version 0.19.0"
         },
         "thinking": {
           "type": "boolean",

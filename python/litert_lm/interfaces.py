@@ -18,17 +18,121 @@ from __future__ import annotations
 
 import abc
 import collections.abc
+import ctypes
 import dataclasses
+from importlib import metadata
 from importlib import resources
 import json
 import logging
 import os
+import pathlib
+import re
 import sys
 from typing import Any
+import warnings
 
 from ._ffi import ActivationDataType
+from ._ffi import create_optional_checked
+from ._ffi import get_checked
+from ._ffi import KvCacheType
+from ._ffi import LiteRtLmConstraintProviderType
+from ._ffi import SpeculativeDecodingMode
 from ._messages import Contents
 from ._messages import Message
+
+# The file names of the LiteRT dispatch library for NVIDIA TensorRT-RTX on Linux
+# and on Windows.
+_NVIDIA_DISPATCH_LIB_NAMES = (
+    "libLiteRtDispatch_Nvidia.so",
+    "libLiteRtDispatch_Nvidia.dll",
+)
+
+# NVIDIA's PyPI packages that hold the CUDA runtime and TensorRT-RTX, which the
+# dispatch library and the compiler plugin link against, and the file names of
+# those two libraries on Linux and on Windows. The CUDA runtime packages come
+# first because TensorRT-RTX links against the CUDA runtime.
+_NVIDIA_RUNTIME_PACKAGES = (
+    "nvidia-cuda-runtime-cu12",
+    "nvidia-cuda-runtime",
+    "tensorrt-rtx-cu12-libs",
+    "tensorrt-rtx-cu13-libs",
+)
+_NVIDIA_RUNTIME_LIB_NAME = re.compile(
+    r"libcudart\.so\.\d+|cudart64_\d+\.dll"
+    r"|libtensorrt_rtx\.so\.\d+|tensorrt_rtx_\d+_\d+\.dll"
+)
+
+_NPU_NOT_FOUND = (
+    "NPU is supported only for NVIDIA TensorRT-RTX and for Intel OpenVINO on"
+    " Windows. NVIDIA's dispatch library or driver was not found."
+)
+
+
+def _has_nvidia_dispatch_lib(lib_dir: str) -> bool:
+  """Returns whether `lib_dir` holds NVIDIA's dispatch library."""
+  return any(
+      os.path.isfile(os.path.join(lib_dir, name))
+      for name in _NVIDIA_DISPATCH_LIB_NAMES
+  )
+
+
+def _load_nvidia_runtime_libs() -> None:
+  """Loads the CUDA runtime and TensorRT-RTX from NVIDIA's PyPI packages.
+
+  pip installs these libraries where the system does not look for libraries, so
+  they are loaded here by path. NVIDIA's dispatch library and compiler plugin
+  then use the loaded copies. A package that is not installed is skipped, and
+  the copy of its library that the system finds is used instead.
+  """
+  for package in _NVIDIA_RUNTIME_PACKAGES:
+    try:
+      files = metadata.files(package) or ()
+    except metadata.PackageNotFoundError:
+      continue
+    for file in files:
+      if not _NVIDIA_RUNTIME_LIB_NAME.fullmatch(file.name):
+        continue
+      path = str(file.locate())
+      try:
+        ctypes.CDLL(path)
+      except OSError as e:
+        logging.warning(
+            "Could not load %s of the %s package: %s", path, package, e
+        )
+
+
+def _find_nvidia_dispatch_lib_dir() -> str | None:
+  """Finds the LiteRT dispatch library for NVIDIA TensorRT-RTX.
+
+  Returns:
+    The directory that holds the dispatch library, if the
+    ai-edge-litert-sdk-nvidia package is installed and the NVIDIA driver is
+    present. None otherwise.
+  """
+  try:
+    import ai_edge_litert_sdk_nvidia  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
+  except ImportError:
+    return None
+  lib_dir = ai_edge_litert_sdk_nvidia.get_dispatch_lib_dir()
+  if lib_dir is None:
+    return None
+  lib_dir = str(lib_dir)
+
+  # TensorRT-RTX needs the CUDA library of the NVIDIA driver. Loading it does
+  # not initialize CUDA.
+  driver_lib = "nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1"
+  try:
+    ctypes.CDLL(driver_lib)
+  except OSError as e:
+    logging.warning(
+        "Found NVIDIA's dispatch library in %s, but could not load the NVIDIA"
+        " driver library %s: %s. NVIDIA TensorRT-RTX is not used.",
+        lib_dir,
+        driver_lib,
+        e,
+    )
+    return None
+  return lib_dir
 
 
 class Backend(abc.ABC):
@@ -84,6 +188,15 @@ class GPU(Backend):
 class NPU(Backend):
   """NPU hardware backend for LiteRT-LM.
 
+  The model runs through a LiteRT dispatch library. When
+  `litert_dispatch_lib_dir` is None, the library is NVIDIA TensorRT-RTX's if
+  the ai-edge-litert-sdk-nvidia package is installed and the NVIDIA driver is
+  present, and otherwise Intel OpenVINO's on Windows.
+
+  NVIDIA's library needs the CUDA runtime and TensorRT-RTX. They are loaded from
+  NVIDIA's PyPI packages (nvidia-cuda-runtime-cu12 and tensorrt-rtx-cu12-libs,
+  or their CUDA 13 counterparts) when those are installed.
+
   Attributes:
     litert_dispatch_lib_dir: The directory containing LiteRT dispatch libs.
   """
@@ -94,9 +207,9 @@ class NPU(Backend):
     """Initializes the NPU backend.
 
     Raises:
-      RuntimeError: If the NPU backend is not supported on the current platform,
-        if the 'openvino' package fails to import, or if no NPU device is
-        detected.
+      RuntimeError: If no dispatch library can be used: NVIDIA's dispatch
+        library or driver is not found and the platform is not Windows, the
+        'openvino' package fails to import, or OpenVINO detects no NPU device.
     """
     if self.litert_dispatch_lib_dir == "":  # pylint: disable=g-explicit-bool-comparison
       logging.warning(
@@ -107,27 +220,32 @@ class NPU(Backend):
       object.__setattr__(self, "litert_dispatch_lib_dir", "")
       return
     elif self.litert_dispatch_lib_dir is None:
+      nvidia_dispatch_lib_dir = _find_nvidia_dispatch_lib_dir()
+      if nvidia_dispatch_lib_dir is not None:
+        object.__setattr__(
+            self, "litert_dispatch_lib_dir", nvidia_dispatch_lib_dir
+        )
+        _load_nvidia_runtime_libs()
+        return
+
       if sys.platform != "win32":
         raise RuntimeError(
-            "NPU is supported only for Intel OpenVINO on Windows. Current"
-            f" platform is '{sys.platform}'."
+            f"{_NPU_NOT_FOUND} Current platform is '{sys.platform}'."
         )
 
       try:
-        import openvino as ov  # pylint: disable=g-import-not-at-top  # pytype: disable=import-error
+        import openvino as ov  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
       except ImportError as e:
         raise RuntimeError(
-            "NPU is supported only for Intel OpenVINO on Windows. Failed to"
-            " import the 'openvino' package. Please ensure 'openvino' is"
-            " installed."
+            f"{_NPU_NOT_FOUND} Failed to import the 'openvino' package. Please"
+            " ensure 'openvino' is installed."
         ) from e
 
-      available_devices = ov.Core().available_devices
+      available_devices = ov.Core().available_devices  # pyrefly: ignore[unbound-name]
       if "NPU" not in available_devices:
         raise RuntimeError(
-            "NPU is supported only for Intel OpenVINO on Windows. No NPU"
-            " device detected by OpenVINO (available devices:"
-            f" {available_devices})."
+            f"{_NPU_NOT_FOUND} No NPU device detected by OpenVINO (available"
+            f" devices: {available_devices})."
         )
 
       litert_dispatch_lib_dir = str(
@@ -140,7 +258,15 @@ class NPU(Backend):
       # openvino package place the NPU libs in "libs".
       # Includes to PATH so Windows can load it.
       libs_dir = os.path.join(os.path.dirname(ov.__file__), "libs")
-      os.environ["PATH"] = os.environ["PATH"] + ";" + libs_dir
+      current_path = os.environ.get("PATH", "")
+      if libs_dir not in current_path.split(os.pathsep):
+        os.environ["PATH"] = (
+            f"{current_path}{os.pathsep}{libs_dir}"
+            if current_path
+            else libs_dir
+        )
+    elif _has_nvidia_dispatch_lib(self.litert_dispatch_lib_dir):
+      _load_nvidia_runtime_libs()
 
     if not self.litert_dispatch_lib_dir:
       raise RuntimeError(
@@ -359,6 +485,60 @@ class LoraConfig:
   audio_lora_path: str | None = None
 
 
+@dataclasses.dataclass
+class ConstrainedDecodingConfig:
+  """Configuration for constrained decoding.
+
+  Attributes:
+      enable: Whether constraint decoding is enabled.
+      provider: The constraint provider type.
+  """
+
+  enable: bool = True
+  provider: LiteRtLmConstraintProviderType | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class SpeculativeDecodingConfig:
+  """Speculative decoding (e.g. MTP) configuration.
+
+  Set on the engine (`speculative_decoding_config`) as the default of its
+  conversations and sessions, and on `create_conversation` / `create_session`
+  as an override. Fields left None inherit the engine's values (on the engine:
+  the runtime defaults).
+
+  Attributes:
+      mode: How speculative decoding is used. The runtime default is
+        `SpeculativeDecodingMode.OFF`.
+      lenience: The lenience factor c in [0, 1] of the speculative decoding
+        acceptance test. WARNING: any c > 0 gives up the quality guarantee of
+        speculative decoding. With c = 0 (the runtime default), speculative
+        decoding is lossless: emitted tokens follow the sampling distribution p,
+        the same as without speculative decoding. With c > 0, a drafted token
+        that differs from the verifier's sample is still accepted with
+        probability c, so emitted tokens follow (1 - c) * p + c * delta(draft)
+        and can differ from what the model itself would produce. Only set c > 0
+        if lower output quality is an acceptable price for speed; c = 1 accepts
+        every drafted token. The NPU backend does not support lenience and stays
+        exact.
+  """
+
+  mode: SpeculativeDecodingMode | None = None
+  lenience: float | None = None
+
+  def __post_init__(self):
+    if self.mode is not None and not isinstance(
+        self.mode, SpeculativeDecodingMode
+    ):
+      raise ValueError(
+          f"mode must be a SpeculativeDecodingMode or None, got {self.mode!r}"
+      )
+    if self.lenience is not None and not 0.0 <= self.lenience <= 1.0:
+      raise ValueError(
+          f"lenience must be in [0, 1] or None, got {self.lenience!r}"
+      )
+
+
 @dataclasses.dataclass(kw_only=True)
 class AbstractEngine(abc.ABC):
   """Abstract base class for LiteRT-LM engines.
@@ -374,10 +554,15 @@ class AbstractEngine(abc.ABC):
         the engine's default.
       vision_backend: The hardware backend used for vision encoding.
       audio_backend: The hardware backend used for audio encoding.
-      enable_speculative_decoding: Whether to enable speculative decoding. If
-        None, use the model's default. If True, enable speculative decoding; an
-        error will be thrown if the model does not support it. If False, disable
-        it.
+      enable_speculative_decoding: Deprecated; use `speculative_decoding_config`
+        instead. Passing a value other than None emits a `DeprecationWarning`.
+        Read only when `speculative_decoding_config` sets no mode: True is mode
+        `SpeculativeDecodingMode.ON` and False is `SpeculativeDecodingMode.OFF`.
+      speculative_decoding_config: The default speculative decoding
+        configuration of the engine's conversations and sessions; each of them
+        can override any field. Fields left None use the runtime defaults (mode
+        `SpeculativeDecodingMode.OFF`). Modes ON and ADAPTIVE load the drafter
+        when the engine is created.
       lora_rank_config: Configuration for LoRA ranks.
       bos_token_id: The BOS token id for the model if one is configured.
       eos_token_ids: Stop token sequences configured for the model.
@@ -386,6 +571,35 @@ class AbstractEngine(abc.ABC):
         attention KV cache on supported models to minimize memory usage. When
         disabled, memory is allocated for the full context length, enabling
         instant rewinding at higher memory cost.
+      head_chunked_attention_mib: Experimental. Target size in MiB for splitting
+        multi-token GQA prefill attention scores across query-head chunks on
+        supported GPU models. Negative values disable chunking, 0 uses the
+        default target (768 MiB), and positive values set the target size in
+        MiB. If None, use the native engine's default.
+      kv_cache_type: Experimental. KV cache quantization type
+        (`KvCacheType.DEFAULT` or `KvCacheType.INT8`) on global attention layers
+        for supported Artisan GPU models when static range quantization is not
+        used. If `KvCacheType.INT8` is chosen for a non-Artisan-GPU model, a
+        warning is logged and execution continues with the default KV cache. If
+        None, use the native engine's default.
+      enable_ynnpack: Whether YNNPACK should delegate supported operations
+        before XNNPACK. If None, use the native engine's default.
+      max_vision_tokens_per_image: Maximum number of vision tokens per image.
+        When set, the engine only loads the vision encoder/adapter signatures
+        that fit this limit. This does not downscale input images: pass a
+        `visual_token_budget` no larger than this limit to
+        `create_conversation`, otherwise images are processed with the model's
+        default token limit, which may require a signature that was not loaded.
+        Image downscaling is currently only supported by Gemma4 models, whose
+        budget options are 70, 140, 280, 560, or 1120. If None, use the model's
+        default.
+      selected_signatures: Model signatures the main executor compiles and runs,
+        for example ["prefill_1024", "decode"]. To run complete token
+        generation, keep at least one prefill signature and "decode". When MTP
+        is enabled, make sure "verify" is also included. If None, every
+        signature of the model is used, except that NVIDIA's TensorRT-RTX
+        backend leaves out every prefill signature but the largest. To use a
+        smaller one there, select it.
   """
 
   model_path: str
@@ -396,9 +610,18 @@ class AbstractEngine(abc.ABC):
   vision_backend: Backend | None = None
   audio_backend: Backend | None = None
   enable_speculative_decoding: bool | None = None
+  speculative_decoding_config: SpeculativeDecodingConfig | None = None
   lora_rank_config: LoraRankConfig | None = None
   activation_data_type: ActivationDataType | None = None
   use_ringbuffers_local_attention: bool | None = None
+  head_chunked_attention_mib: int | None = None
+  kv_cache_type: KvCacheType | None = None
+  enable_ynnpack: bool | None = None
+  max_vision_tokens_per_image: int | None = None
+  selected_signatures: collections.abc.Sequence[str] | None = None
+  _enable_debugger: bool | None = dataclasses.field(
+      default=None, init=False, repr=False, compare=False
+  )
 
   def __enter__(self) -> AbstractEngine:
     """Initializes the engine resources."""
@@ -426,10 +649,12 @@ class AbstractEngine(abc.ABC):
       filter_channel_content_from_kv_cache: bool | None = None,
       thinking_config: ThinkingConfig | None = None,
       sampler_config: SamplerConfig | None = None,
+      constrained_decoding_config: ConstrainedDecodingConfig | None = None,
       lora_config: LoraConfig | None = None,
       max_output_tokens: int | None = None,
       chat_template: str | None = None,
-      enable_response_format: bool = False,
+      enable_speculative_decoding: bool | None = None,
+      speculative_decoding_config: SpeculativeDecodingConfig | None = None,
   ) -> AbstractConversation:
     """Creates a new conversation for this engine.
 
@@ -448,12 +673,21 @@ class AbstractEngine(abc.ABC):
         thinking_config: Configuration for thinking/reasoning generation.
         sampler_config: Configuration for the sampling process. If None, then
           uses the engine's default values.
+        constrained_decoding_config: Configuration for constrained decoding.
         lora_config: Configuration for LoRA adapters.
-        max_output_tokens: The maximum number of output tokens.
+        max_output_tokens: The maximum number of tokens to generate per
+          response. For thinking models, both thinking (reasoning) tokens and
+          the final response tokens count towards this limit.
         chat_template: The Jinja chat template content to use for formatting. If
           not set, use the default provided by the model or the engine.
-        enable_response_format: Whether to enable response format (constrained
-          decoding). If True, initializes the constraint provider LLGuidance.
+        enable_speculative_decoding: Deprecated; use
+          `speculative_decoding_config` instead (True is mode
+          `SpeculativeDecodingMode.ON`; False is `SpeculativeDecodingMode.OFF`).
+          Passing a value other than None emits a `DeprecationWarning`. Ignored
+          if `speculative_decoding_config` sets a mode.
+        speculative_decoding_config: The speculative decoding configuration for
+          this conversation, which overrides the engine's. Fields left None (or
+          a None config, the default) inherit the engine's configuration.
     """
 
   @abc.abstractmethod
@@ -463,6 +697,8 @@ class AbstractEngine(abc.ABC):
       apply_prompt_template: bool = True,
       sampler_config: SamplerConfig | None = None,
       lora_config: LoraConfig | None = None,
+      enable_speculative_decoding: bool | None = None,
+      speculative_decoding_config: SpeculativeDecodingConfig | None = None,
   ) -> AbstractSession:
     """Creates a new session for this engine.
 
@@ -472,6 +708,14 @@ class AbstractEngine(abc.ABC):
         sampler_config: Configuration for the sampling process. If None, then
           uses the engine's default values.
         lora_config: Configuration for LoRA adapters.
+        enable_speculative_decoding: Deprecated; use
+          `speculative_decoding_config` instead (True is mode
+          `SpeculativeDecodingMode.ON`; False is `SpeculativeDecodingMode.OFF`).
+          Passing a value other than None emits a `DeprecationWarning`. Ignored
+          if `speculative_decoding_config` sets a mode.
+        speculative_decoding_config: The speculative decoding configuration for
+          this session, which overrides the engine's. Fields left None (or a
+          None config, the default) inherit the engine's configuration.
 
     Returns:
         A new session instance for low-level interaction with the model.
@@ -549,7 +793,9 @@ class AbstractConversation(abc.ABC):
       thinking_config: Configuration for thinking/reasoning generation.
       sampler_config: Configuration for the sampling process.
       lora_config: Configuration for LoRA adapters.
-      max_output_tokens: The maximum number of output tokens.
+      max_output_tokens: The maximum number of tokens to generate per response.
+        For thinking models, both thinking (reasoning) tokens and the final
+        response tokens count towards this limit.
       chat_template: The Jinja chat template content to use for formatting. If
         not set, use the default provided by the model or the engine.
   """
@@ -588,7 +834,9 @@ class AbstractConversation(abc.ABC):
         sampler_config: Configuration for the sampling process. If None, then
           uses the engine's default values.
         lora_config: Configuration for LoRA adapters.
-        max_output_tokens: The maximum number of output tokens.
+        max_output_tokens: The maximum number of tokens to generate per
+          response. For thinking models, both thinking (reasoning) tokens and
+          the final response tokens count towards this limit.
         chat_template: The Jinja chat template content to use for formatting. If
           not set, use the default provided by the model or the engine.
     """
@@ -622,7 +870,8 @@ class AbstractConversation(abc.ABC):
       max_output_tokens: int | None = None,
       thinking_config: ThinkingConfig | None = None,
       response_format: ResponseFormat | None = None,
-  ) -> collections.abc.Mapping[str, Any]:
+      tool_choice: str | collections.abc.Mapping[str, Any] | None = None,
+  ) -> Message:
     """Sends a message and returns the response.
 
     Args:
@@ -636,14 +885,24 @@ class AbstractConversation(abc.ABC):
           tokens.
         no_repeat_ngram_config: Configuration for banning repetitive ngrams.
         suppress_tokens_config: Configuration for suppressing specific tokens.
-        max_output_tokens: The maximum number of output tokens.
+        max_output_tokens: The maximum number of tokens to generate per
+          response. For thinking models, both thinking (reasoning) tokens and
+          the final response tokens count towards this limit.
         thinking_config: Configuration for thinking/reasoning generation.
         response_format: The expected format of the response. If provided, the
           response will be constrained to this format.
+        tool_choice: Controls which (if any) tool the model calls for this
+          message. One of "auto", "none", "required", a forced function like
+          {"type": "function", "function": {"name": ...}}, or allowed tools like
+          {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools":
+          [...]}}. Only used when constrained decoding is enabled and the
+          conversation has tools. With automatic tool calling, it doesn't apply
+          to the tool responses sent back to the model.
 
     Returns:
-        A dictionary containing the model's response. The structure is:
-        {"role": "assistant", "content": [{"type": "text", "text": "..."}]}
+        A Message containing the model's response. Its `finish_reason` and
+        `executor_stats` tell how the turn ended; with automatic tool calling,
+        they are those of the last tool-call round.
     """
 
   @abc.abstractmethod
@@ -657,7 +916,8 @@ class AbstractConversation(abc.ABC):
       max_output_tokens: int | None = None,
       thinking_config: ThinkingConfig | None = None,
       response_format: ResponseFormat | None = None,
-  ) -> collections.abc.Iterator[collections.abc.Mapping[str, Any]]:
+      tool_choice: str | collections.abc.Mapping[str, Any] | None = None,
+  ) -> collections.abc.Iterator[Message]:
     """Sends a message and streams the response.
 
     Args:
@@ -671,14 +931,27 @@ class AbstractConversation(abc.ABC):
           tokens.
         no_repeat_ngram_config: Configuration for banning repetitive ngrams.
         suppress_tokens_config: Configuration for suppressing specific tokens.
-        max_output_tokens: The maximum number of output tokens.
+        max_output_tokens: The maximum number of tokens to generate per
+          response. For thinking models, both thinking (reasoning) tokens and
+          the final response tokens count towards this limit.
         thinking_config: Configuration for thinking/reasoning generation.
         response_format: The expected format of the response. If provided, the
           response will be constrained to this format.
+        tool_choice: Controls which (if any) tool the model calls for this
+          message. One of "auto", "none", "required", a forced function like
+          {"type": "function", "function": {"name": ...}}, or allowed tools like
+          {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools":
+          [...]}}. Only used when constrained decoding is enabled and the
+          conversation has tools. With automatic tool calling, it doesn't apply
+          to the tool responses sent back to the model.
 
     Returns:
-        An iterator yielding dictionaries containing chunks of the model's
-        response.
+        An iterator yielding Message chunks of the model's response. When the
+        turn ends, the last element is a Message without content whose
+        `finish_reason` (and `executor_stats`) tell how it ended; with
+        automatic tool calling, only the last tool-call round yields one. A
+        cancelled or failed turn has no such element. Conversations that can't
+        tell how a turn ended (e.g. ADB conversations) don't yield it either.
     """
 
   @abc.abstractmethod
@@ -706,11 +979,29 @@ class AbstractConversation(abc.ABC):
     """The number of tokens in the KV Cache (prefill + decode)."""
 
   @abc.abstractmethod
+  def clone(self) -> AbstractConversation:
+    """Clones the conversation, copying its state for independent use.
+
+    Returns:
+        A new conversation instance with the same message history, KV cache
+        state, and configuration.
+    """
+
+  @abc.abstractmethod
   def get_benchmark_info(self) -> BenchmarkInfo:
     """Returns the benchmark info of the conversation."""
 
   def cancel_process(self) -> None:
     """Cancels the current inference process."""
+
+  def get_debug_artifacts(self) -> DebugArtifacts | None:
+    """Retrieves intermediate tensor dumps and execution trace logs.
+
+    Returns:
+      DebugArtifacts instance containing sorted Safetensors paths and the trace
+      log path, or None if the debugger is disabled or uninitialized.
+    """
+    return None
 
 
 @dataclasses.dataclass
@@ -718,8 +1009,9 @@ class BenchmarkInfo:
   """Results from a benchmark run.
 
   Attributes:
-      init_time_in_second: The time in seconds to initialize the engine and the
-        conversation.
+      init_time_in_second: The time in seconds to create the engine. Session
+        and conversation creation are not included. 0 if the engine didn't
+        report it.
       time_to_first_token_in_second: The time in seconds to the first token.
       last_prefill_token_count: The number of tokens in the last prefill.
       last_prefill_tokens_per_second: The number of tokens processed per second
@@ -739,42 +1031,68 @@ class BenchmarkInfo:
 
 def create_benchmark_info(lib: Any, info_ptr: Any) -> BenchmarkInfo:
   """Creates a BenchmarkInfo object from a C API pointer."""
-  num_prefill_turns = lib.litert_lm_benchmark_info_get_num_prefill_turns(
-      info_ptr
+  num_prefill_turns = get_checked(
+      lib,
+      "litert_lm_benchmark_info_get_num_prefill_turns",
+      ctypes.c_size_t,
+      info_ptr,
   )
   if num_prefill_turns > 0:
-    last_prefill_count = (
-        lib.litert_lm_benchmark_info_get_prefill_token_count_at(
-            info_ptr, num_prefill_turns - 1
-        )
+    last_prefill_count = get_checked(
+        lib,
+        "litert_lm_benchmark_info_get_prefill_token_count_at",
+        ctypes.c_size_t,
+        info_ptr,
+        num_prefill_turns - 1,
     )
-    last_prefill_tps = (
-        lib.litert_lm_benchmark_info_get_prefill_tokens_per_sec_at(
-            info_ptr, num_prefill_turns - 1
-        )
+    last_prefill_tps = get_checked(
+        lib,
+        "litert_lm_benchmark_info_get_prefill_tokens_per_sec_at",
+        ctypes.c_double,
+        info_ptr,
+        num_prefill_turns - 1,
     )
   else:
     last_prefill_count = 0
     last_prefill_tps = 0.0
 
-  num_decode_turns = lib.litert_lm_benchmark_info_get_num_decode_turns(info_ptr)
+  num_decode_turns = get_checked(
+      lib,
+      "litert_lm_benchmark_info_get_num_decode_turns",
+      ctypes.c_size_t,
+      info_ptr,
+  )
   if num_decode_turns > 0:
-    last_decode_count = lib.litert_lm_benchmark_info_get_decode_token_count_at(
-        info_ptr, num_decode_turns - 1
+    last_decode_count = get_checked(
+        lib,
+        "litert_lm_benchmark_info_get_decode_token_count_at",
+        ctypes.c_size_t,
+        info_ptr,
+        num_decode_turns - 1,
     )
-    last_decode_tps = lib.litert_lm_benchmark_info_get_decode_tokens_per_sec_at(
-        info_ptr, num_decode_turns - 1
+    last_decode_tps = get_checked(
+        lib,
+        "litert_lm_benchmark_info_get_decode_tokens_per_sec_at",
+        ctypes.c_double,
+        info_ptr,
+        num_decode_turns - 1,
     )
   else:
     last_decode_count = 0
     last_decode_tps = 0.0
 
   return BenchmarkInfo(
-      init_time_in_second=lib.litert_lm_benchmark_info_get_total_init_time_in_second(
-          info_ptr
+      init_time_in_second=get_checked(
+          lib,
+          "litert_lm_benchmark_info_get_total_init_time_in_second",
+          ctypes.c_double,
+          info_ptr,
       ),
-      time_to_first_token_in_second=lib.litert_lm_benchmark_info_get_time_to_first_token(
-          info_ptr
+      time_to_first_token_in_second=get_checked(
+          lib,
+          "litert_lm_benchmark_info_get_time_to_first_token",
+          ctypes.c_double,
+          info_ptr,
       ),
       last_prefill_token_count=last_prefill_count,
       last_prefill_tokens_per_second=last_prefill_tps,
@@ -795,10 +1113,15 @@ class AbstractBenchmark(abc.ABC):
       max_num_tokens: Maximum number of tokens for the KV cache. If None, use
         the engine/model's default.
       cache_dir: Directory for caching compiled model artifacts.
-      enable_speculative_decoding: Whether to enable speculative decoding. If
-        None, use the model's default. If True, enable speculative decoding; an
-        error will be thrown if the model does not support it. If False, disable
-        it.
+      enable_speculative_decoding: Deprecated; use `speculative_decoding_config`
+        instead. Passing a value other than None to `Benchmark` emits a
+        `DeprecationWarning`. Read only when `speculative_decoding_config` sets
+        no mode: True is mode `SpeculativeDecodingMode.ON` and False is
+        `SpeculativeDecodingMode.OFF`.
+      speculative_decoding_config: The speculative decoding configuration of the
+        benchmarked engine. Fields left None use the runtime defaults (mode
+        `SpeculativeDecodingMode.OFF`). Modes `ON` and `ADAPTIVE` require
+        `prefill_tokens=0` and `decode_tokens=0`.
       bos_token_id: The BOS token id for the model if one is configured.
       eos_token_ids: Stop token sequences configured for the model.
       prompt: The custom prompt string to tokenize and run. If the tokenized
@@ -809,6 +1132,19 @@ class AbstractBenchmark(abc.ABC):
         attention KV cache on supported models to minimize memory usage. When
         disabled, memory is allocated for the full context length, enabling
         instant rewinding at higher memory cost.
+      head_chunked_attention_mib: Experimental. Target size in MiB for splitting
+        multi-token GQA prefill attention scores across query-head chunks on
+        supported GPU models. Negative values disable chunking, 0 uses the
+        default target (768 MiB), and positive values set the target size in
+        MiB. If None, use the native engine's default.
+      kv_cache_type: Experimental. KV cache quantization type
+        (`KvCacheType.DEFAULT` or `KvCacheType.INT8`) on global attention layers
+        for supported Artisan GPU models when static range quantization is not
+        used. If `KvCacheType.INT8` is chosen for a non-Artisan-GPU model, a
+        warning is logged and execution continues with the default KV cache. If
+        None, use the native engine's default.
+      enable_ynnpack: Whether YNNPACK should delegate supported operations
+        before XNNPACK. If None, use the native engine's default.
   """
 
   model_path: str
@@ -818,9 +1154,25 @@ class AbstractBenchmark(abc.ABC):
   max_num_tokens: int | None = None
   cache_dir: str | None = None
   enable_speculative_decoding: bool | None = None
+  speculative_decoding_config: SpeculativeDecodingConfig | None = None
   prompt: str = "How are you"
   activation_data_type: ActivationDataType | None = None
   use_ringbuffers_local_attention: bool | None = None
+  head_chunked_attention_mib: int | None = None
+  kv_cache_type: KvCacheType | None = None
+  enable_ynnpack: bool | None = None
+
+  def __enter__(self) -> AbstractBenchmark:
+    """Initializes the benchmark resources."""
+    return self
+
+  def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    """Releases the benchmark resources."""
+    del exc_type, exc_val, exc_tb
+    self.close()
+
+  def close(self) -> None:
+    """Releases any underlying benchmark resources."""
 
   @abc.abstractmethod
   def run(self) -> BenchmarkInfo:
@@ -859,7 +1211,6 @@ class Responses:
   token_scores: list[list[float]] = dataclasses.field(default_factory=list)
 
 
-# TODO(b/482060476): Add clone() API once switching to advanced engine.
 class AbstractSession(abc.ABC):
   """Abstract base class for managing LiteRT-LM sessions."""
 
@@ -873,6 +1224,14 @@ class AbstractSession(abc.ABC):
   def __exit__(self, exc_type, exc_val, exc_tb) -> None:
     """Releases the session."""
     del exc_type, exc_val, exc_tb
+
+  @abc.abstractmethod
+  def clone(self) -> AbstractSession:
+    """Clones the session, copying its state for independent use.
+
+    Returns:
+        A new session instance with the same KV cache state and configuration.
+    """
 
   @abc.abstractmethod
   def run_prefill(self, contents: list[str]) -> None:
@@ -927,3 +1286,83 @@ class AbstractSession(abc.ABC):
   @abc.abstractmethod
   def cancel_process(self) -> None:
     """Cancels the ongoing inference process."""
+
+  def get_debug_artifacts(self) -> DebugArtifacts | None:
+    """Retrieves intermediate tensor dumps and execution trace logs.
+
+    Returns:
+        DebugArtifacts instance containing sorted Safetensors paths and the
+        trace log path, or None if the debugger is disabled or uninitialized.
+    """
+    return None
+
+
+@dataclasses.dataclass
+class DebugArtifacts:
+  """Debug artifacts generated by LiteRT-LM Debugger.
+
+  Attributes:
+      tensor_paths: A list of file paths to HuggingFace Safetensors dumps.
+      trace_log_path: File path to the token generation trace log (JSONL), or
+        None if no trace log was produced.
+  """
+
+  tensor_paths: list[pathlib.Path]
+  trace_log_path: pathlib.Path | None = None
+
+
+def get_debug_artifacts(
+    lib: Any,
+    ptr: Any,
+    engine: AbstractEngine | None,
+    get_debug_info_fn: str,
+) -> DebugArtifacts | None:
+  """Retrieves debug artifacts for a C session or conversation handle."""
+  if not engine:
+    return None
+
+  if not engine._enable_debugger:  # pylint: disable=protected-access
+    warnings.warn(
+        "LiteRT-LM Debugger is disabled for this engine. To capture debug "
+        "artifacts, set ExperimentalFlags.enable_debugger = True before "
+        "creating the Engine.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    return None
+
+  if not ptr or not engine.cache_dir:
+    return None
+
+  debug_info_ptr = create_optional_checked(lib, get_debug_info_fn, ptr)
+  if not debug_info_ptr:
+    return None
+
+  try:
+    capture_dir_bytes = get_checked(
+        lib,
+        "litert_lm_experimental_session_debug_info_get_capture_dir",
+        ctypes.c_char_p,
+        debug_info_ptr,
+    )
+    if not capture_dir_bytes:
+      return None
+    capture_dir_str = capture_dir_bytes.decode("utf-8")
+  finally:
+    lib.litert_lm_experimental_session_debug_info_delete(debug_info_ptr)
+
+  if not capture_dir_str:
+    return None
+
+  session_dir = pathlib.Path(engine.cache_dir) / capture_dir_str
+  if not session_dir.exists() or not session_dir.is_dir():
+    return None
+
+  tensor_paths = sorted(session_dir.glob("*.safetensors"))
+  trace_log = session_dir / "generated_tokens.jsonl"
+  trace_log_path = trace_log if trace_log.exists() else None
+
+  return DebugArtifacts(
+      tensor_paths=tensor_paths,
+      trace_log_path=trace_log_path,
+  )

@@ -15,14 +15,15 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LM_RUNTIME_COMPONENTS_PROMPT_TEMPLATE_H_
 #define THIRD_PARTY_ODML_LITERT_LM_RUNTIME_COMPONENTS_PROMPT_TEMPLATE_H_
 
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
-#include "runtime/components/rust/minijinja_template.rs.h"
 
 namespace litert::lm {
 
@@ -36,11 +37,12 @@ namespace litert::lm {
 //
 // const json user_message{
 //     {"role", "user"},
-//     {"content", "I need help"},
+//     {"content", {{{"type", "text"}, {"text", "I need help"}}}},
 // };
 // const json assistant_message{
 //     {"role", "assistant"},
-//     {"content", "Hi, what can I do for you?"},
+//     {"content", {{{"type", "text"}, {"text", "Hi, what can I do for
+//     you?"}}}},
 // };
 // const json tools = json::parse(R"({
 //   "type": "function",
@@ -62,7 +64,7 @@ namespace litert::lm {
 //
 // PromptTemplateInput input;
 // input.messages = json::array({user_message,
-//                                message_assistant_text});
+//                                assistant_message});
 // input.tools = tools;
 // input.add_generation_prompt = false;
 // input.extra_context = json::object({{"extra_key", "extra_value"}});
@@ -99,21 +101,6 @@ struct PromptTemplateInput {
 
 // The capabilities of the prompt template.
 struct PromptTemplateCapabilities {
-  // Whether the template supports tools.
-  bool supports_tools = false;
-  // Whether the template supports tool calls.
-  bool supports_tool_calls = false;
-  // Whether the template supports system role.
-  bool supports_system_role = false;
-  // Whether the template supports parallel tool calls.
-  bool supports_parallel_tool_calls = false;
-  // Whether the template supports tool call id.
-  bool supports_tool_call_id = false;
-
-  // Whether the template requires typed content. {"type": "text"}, {"type":
-  // "image"}, {"type": "audio"}, {"type": "video"} etc.
-  bool requires_typed_content = false;
-
   // Whether the template supports single turn, i.e. appending to the prefill
   // without repeating the whole history.
   bool supports_single_turn = false;
@@ -124,10 +111,9 @@ class PromptTemplate {
  public:
   // Creates a PromptTemplate from the string content.
   // template_content: the jinja template string.
-  // edit_template_for_minijinja: whether to edit the template to be compatible
-  // with Mini Jinja.
-  explicit PromptTemplate(absl::string_view template_content,
-                          bool edit_template_for_minijinja = true);
+  explicit PromptTemplate(absl::string_view template_content);
+
+  ~PromptTemplate();
 
   // Copying constructor.
   PromptTemplate(const PromptTemplate&);
@@ -147,17 +133,24 @@ class PromptTemplate {
   // Returns the template source string.
   absl::string_view GetTemplateSource() const;
 
+  // Returns the sorted list of top-level undeclared template variables
+  // referenced by this template (excluding built-in Jinja globals and
+  // registered helper functions).
+  absl::StatusOr<std::vector<std::string>> GetUndeclaredVariables() const;
+
   // Returns the capabilities that the prompt template supports.
   const PromptTemplateCapabilities& GetCapabilities() const {
     return capabilities_;
   }
 
  private:
-  rust::Box<MinijinjaTemplate> minijinja_template_;
+  struct MinijinjaTemplateImpl;
+  std::unique_ptr<MinijinjaTemplateImpl> minijinja_template_;
 
   // The capabilities of the prompt template. Auto inferred from the template
   // source string.
   PromptTemplateCapabilities capabilities_;
 };
+
 }  // namespace litert::lm
 #endif  // THIRD_PARTY_ODML_LITERT_LM_RUNTIME_COMPONENTS_PROMPT_TEMPLATE_H_

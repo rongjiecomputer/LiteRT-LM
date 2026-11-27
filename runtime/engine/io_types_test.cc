@@ -14,6 +14,7 @@
 
 #include "runtime/engine/io_types.h"
 
+#include <cstdint>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -25,7 +26,8 @@
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "litert/test/matchers.h"  // from @litert
-#include "runtime/components/logits_processor/constrained_decoding/fake_constraint.h"
+#include "runtime/components/constrained_decoding/fake_constraint.h"
+#include "runtime/executor/executor_stats.h"
 #include "runtime/proto/engine.pb.h"
 #include "runtime/util/test_utils.h"  // NOLINT
 
@@ -34,6 +36,7 @@ namespace {
 
 using ::testing::ContainsRegex;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::status::StatusIs;
 
 TEST(ResponsesTest, GetTaskState) {
@@ -392,19 +395,23 @@ TEST(BenchmarkInfoTests, AddMarks) {
   BenchmarkInfo benchmark_info(GetBenchmarkParams());
   EXPECT_OK(benchmark_info.TimeMarkDelta("sampling"));
   absl::SleepFor(absl::Milliseconds(200));
+  const absl::Time before_second_mark = absl::Now();
   EXPECT_OK(benchmark_info.TimeMarkDelta("sampling"));
   absl::SleepFor(absl::Milliseconds(200));
   EXPECT_OK(benchmark_info.TimeMarkDelta("sampling"));
+  const absl::Duration since_second_mark = absl::Now() - before_second_mark;
   EXPECT_EQ(benchmark_info.GetMarkDurations().size(), 1);
 
   // The time should record the duration between the 2nd and 3rd calls, which
   // should be slightly more than 200ms.
   EXPECT_GT(benchmark_info.GetMarkDurations().at("sampling"),
             absl::Milliseconds(200));
-  // Verify that the time doesn't record the duration between the 1st and 3nd
-  // calls, which is less than 200ms + 200ms = 400ms.
-  EXPECT_LT(benchmark_info.GetMarkDurations().at("sampling"),
-            absl::Milliseconds(400));
+  // Verify that the time doesn't record the duration since the 1st call. That
+  // would also include the first 200ms sleep. The slack absorbs differences
+  // between `absl::Now()` and the steady clock used by `BenchmarkInfo`. Avoid
+  // a fixed upper bound, since sleeps can overshoot on loaded machines.
+  EXPECT_LE(benchmark_info.GetMarkDurations().at("sampling"),
+            since_second_mark + absl::Milliseconds(50));
 }
 
 TEST(BenchmarkInfoTests, AddTwoMarks) {
@@ -445,6 +452,41 @@ TEST(BenchmarkInfoTests, GetTimeToFirstTokenValid) {
 
   // The time to first token should be (larger than) 100ms + 200ms / 50 = 104ms.
   EXPECT_GT(benchmark_info.GetTimeToFirstToken(), 0.104);
+}
+
+TEST(BenchmarkInfoTests, GetTotalInitTimeIsInitTotal) {
+  BenchmarkInfo benchmark_info(GetBenchmarkParams());
+  EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kTotal,
+                                           absl::Milliseconds(800)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(
+      BenchmarkInfo::InitPhase::kModelAssets, absl::Milliseconds(2)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kExecutor,
+                                           absl::Milliseconds(790)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kTokenizer,
+                                           absl::Milliseconds(100)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kSession,
+                                           absl::Milliseconds(10)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(
+      BenchmarkInfo::InitPhase::kConversation, absl::Milliseconds(15)));
+  // The engine creation phases are inside "Init Total", and session and
+  // conversation creation are left out.
+  EXPECT_EQ(benchmark_info.GetTotalInitTime(), absl::Milliseconds(800));
+}
+
+TEST(BenchmarkInfoTests, GetTotalInitTimeWithoutInitTotalIsZero) {
+  BenchmarkInfo benchmark_info(GetBenchmarkParams());
+  EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kExecutor,
+                                           absl::Milliseconds(790)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kTokenizer,
+                                           absl::Milliseconds(100)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(BenchmarkInfo::InitPhase::kSession,
+                                           absl::Milliseconds(10)));
+  EXPECT_OK(benchmark_info.InitPhaseRecord(
+      BenchmarkInfo::InitPhase::kConversation, absl::Milliseconds(15)));
+  // Without "Init Total" the result is zero, not the sum of the other phases:
+  // those can overlap (the tokenizer may load in parallel with the executor),
+  // and "Init Conversation" already contains "Init Session".
+  EXPECT_EQ(benchmark_info.GetTotalInitTime(), absl::ZeroDuration());
 }
 
 TEST(BenchmarkInfoTests, OperatorOutputWithData) {
@@ -495,7 +537,6 @@ TEST(BenchmarkInfoTests, OperatorOutputWithData) {
   TextToTokenIds Turns \(Total 1 turns\):
     Turn 1: .*, 50 tokens
 --------------------------------------------------
---------------------------------------------------
 )";
   EXPECT_THAT(ss.str(), ContainsRegex(expected_output));
 }
@@ -519,6 +560,14 @@ TEST(DecodeConfigTest, SetAndGetMaxOutputTokens) {
 
   decode_config.SetMaxOutputTokens(42);
   EXPECT_EQ(decode_config.GetMaxOutputTokens(), 42);
+}
+
+TEST(DecodeConfigTest, SetAndGetDraftTokenIds) {
+  DecodeConfig decode_config = DecodeConfig::CreateDefault();
+  EXPECT_THAT(decode_config.GetDraftTokenIds(), ::testing::IsEmpty());
+
+  decode_config.SetDraftTokenIds({3, 1, 4});
+  EXPECT_THAT(decode_config.GetDraftTokenIds(), ElementsAre(3, 1, 4));
 }
 
 TEST(VisionExecutorPropertiesTest, OperatorOutput) {
@@ -554,6 +603,229 @@ TEST(AudioExecutorPropertiesTest, OperatorOutput) {
   EXPECT_THAT(ss.str(), ContainsRegex("streaming_chunk_size: 1024"));
   EXPECT_THAT(ss.str(), ContainsRegex("streaming_chunk_overlap_size: 256"));
   EXPECT_THAT(ss.str(), ContainsRegex("audio_shrink_factor: 8"));
+}
+
+TEST(BenchmarkInfoTest, SetAndGetMaxNumTokens) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  EXPECT_EQ(benchmark_info.GetMaxNumTokens(), 0);
+
+  benchmark_info.SetMaxNumTokens(2048);
+  EXPECT_EQ(benchmark_info.GetMaxNumTokens(), 2048);
+}
+
+TEST(BenchmarkInfoTest, SetAndGetExecutorStats) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  EXPECT_FALSE(benchmark_info.GetExecutorStats().has_value());
+
+  ExecutorStats stats;
+  stats.module_name = "Embedding";
+  stats.Accumulate(kTotalLatency, absl::Milliseconds(15));
+  stats.Accumulate("hardware_execution_time_us", 15000);
+
+  benchmark_info.SetExecutorStats(stats);
+  ASSERT_TRUE(benchmark_info.GetExecutorStats().has_value());
+  EXPECT_EQ(benchmark_info.GetExecutorStats()->module_name, "Embedding");
+  EXPECT_EQ(benchmark_info.GetExecutorStats()->GetTotalLatency(),
+            absl::Milliseconds(15));
+
+  // The raw stats are available through the getter but are not printed.
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Executor Stats")));
+  EXPECT_THAT(ss.str(),
+              ::testing::Not(HasSubstr("hardware_execution_time_us")));
+}
+
+TEST(BenchmarkInfoTest, SpeculativeDecodingBlockPrintedWhenMtpRoundsExist) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulateMtpRound(/*drafted_tokens=*/3, /*accepted_tokens=*/2,
+                           /*emitted_tokens=*/3,
+                           /*drafting_time=*/absl::Microseconds(11800),
+                           /*verify_time=*/absl::Microseconds(10200),
+                           /*round_time=*/absl::Microseconds(22000));
+  stats.AccumulateMtpRound(/*drafted_tokens=*/3, /*accepted_tokens=*/2,
+                           /*emitted_tokens=*/3,
+                           /*drafting_time=*/absl::Microseconds(11800),
+                           /*verify_time=*/absl::Microseconds(10200),
+                           /*round_time=*/absl::Microseconds(22000));
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(
+      ss.str(),
+      HasSubstr("  Speculative Decoding (MTP):\n"
+                "    Rounds:            2 (100.0% of decode steps)\n"
+                "    Acceptance rate:   66.7% (4 of 6 drafted tokens)\n"
+                "    Tokens per round:  3.00 (6 emitted)\n"
+                "    Time per round:    22.00 ms (draft 11.80 ms, verify "
+                "10.20 ms)\n"
+                "    Plain decodes:     0\n"));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Mode switches")));
+}
+
+TEST(BenchmarkInfoTest, SpeculativeDecodingBlockPrintsModeSwitches) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulateMtpRound(/*drafted_tokens=*/3, /*accepted_tokens=*/2,
+                           /*emitted_tokens=*/3,
+                           /*drafting_time=*/absl::Milliseconds(6),
+                           /*verify_time=*/absl::Milliseconds(14),
+                           /*round_time=*/absl::Milliseconds(20));
+  stats.AccumulatePlainStep(absl::Milliseconds(10));
+  stats.Accumulate(kMtpModeSwitchesMetric, int64_t{2});
+  stats.Accumulate(kMtpModeSwitchesMetric, int64_t{1});
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(),
+              HasSubstr("    Rounds:            1 (50.0% of decode steps)\n"));
+  EXPECT_THAT(ss.str(),
+              HasSubstr("    Plain decodes:     1 (incl. re-priming), "
+                        "10.00 ms/step\n"
+                        "    Mode switches:     3\n"));
+}
+
+TEST(BenchmarkInfoTest, SpeculativeDecodingBlockPrintsLenientAccepted) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulateMtpRound(/*drafted_tokens=*/3, /*accepted_tokens=*/2,
+                           /*emitted_tokens=*/3,
+                           /*drafting_time=*/absl::Milliseconds(6),
+                           /*verify_time=*/absl::Milliseconds(14),
+                           /*round_time=*/absl::Milliseconds(20));
+  stats.AccumulateMtpLenientAccepted(1);
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(),
+              HasSubstr("    Lenient accepts:   1 (50.0% of accepted)\n"));
+}
+
+TEST(BenchmarkInfoTest, SpeculativeDecodingBlockOmittedWhenNoMtpRounds) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulatePlainStep(absl::Milliseconds(10));
+  stats.AccumulatePlainStep(absl::Milliseconds(10));
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Speculative Decoding")));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Logits-only Decode Steps")));
+  // Plain-only decoding prints no summary; the Decode Turns section already
+  // reports its speed. The raw stats are not printed either.
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Plain Decode Steps")));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("plain_steps")));
+  // Each section prints its own leading separator, so none is doubled.
+  const std::string separator =
+      "--------------------------------------------------\n";
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr(separator + separator)));
+}
+
+TEST(BenchmarkInfoTest, LogitsOnlyDecodeStepsPrintedSeparately) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulateLogitsStep(absl::Milliseconds(8));
+  stats.AccumulateLogitsStep(absl::Milliseconds(9));
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Speculative Decoding")));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Plain Decode Steps")));
+  EXPECT_THAT(ss.str(),
+              HasSubstr("  Logits-only Decode Steps: 2 (8.50 ms/step, "
+                        "excl. sampling)\n"));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("logits_steps")));
+}
+
+TEST(BenchmarkInfoTest, DraftVerificationBlockPrintedWhenDraftsWereVerified) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulateDraftVerification(/*passes=*/2, /*draft_tokens=*/20,
+                                    /*accepted_tokens=*/12,
+                                    /*emitted_tokens=*/13,
+                                    /*verify_time=*/absl::Milliseconds(30));
+  stats.AccumulateDraftVerification(/*passes=*/1, /*draft_tokens=*/4,
+                                    /*accepted_tokens=*/4,
+                                    /*emitted_tokens=*/4,
+                                    /*verify_time=*/absl::Milliseconds(12));
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(),
+              HasSubstr("  Draft Verification:\n"
+                        "    Verifications:     2 (3 passes)\n"
+                        "    Acceptance rate:   66.7% (16 of 24 draft tokens)\n"
+                        "    Tokens per pass:   5.67 (17 emitted)\n"
+                        "    Time per pass:     14.00 ms (21.00 ms per "
+                        "verification)\n"));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Speculative Decoding")));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("draft_verify")));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Lenient accepts")));
+}
+
+TEST(BenchmarkInfoTest, DraftVerificationBlockPrintsLenientAccepted) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulateDraftVerification(/*passes=*/1, /*draft_tokens=*/4,
+                                    /*accepted_tokens=*/4,
+                                    /*emitted_tokens=*/4,
+                                    /*verify_time=*/absl::Milliseconds(12));
+  stats.AccumulateDraftVerifyLenientAccepted(1);
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(),
+              HasSubstr("    Time per pass:     12.00 ms (12.00 ms per "
+                        "verification)\n"
+                        "    Lenient accepts:   1 (25.0% of accepted)\n"));
+}
+
+TEST(BenchmarkInfoTest, DraftVerificationBlockOmittedWithoutVerifications) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ExecutorStats stats;
+  stats.module_name = std::string(kLlmModuleName);
+  stats.AccumulateMtpRound(/*drafted_tokens=*/3, /*accepted_tokens=*/2,
+                           /*emitted_tokens=*/3,
+                           /*drafting_time=*/absl::Milliseconds(6),
+                           /*verify_time=*/absl::Milliseconds(14),
+                           /*round_time=*/absl::Milliseconds(20));
+  benchmark_info.SetExecutorStats(stats);
+
+  std::stringstream ss;
+  ss << benchmark_info;
+  EXPECT_THAT(ss.str(), HasSubstr("Speculative Decoding"));
+  EXPECT_THAT(ss.str(), ::testing::Not(HasSubstr("Draft Verification")));
+}
+
+TEST(ResponsesTest, GetAndSetExecutorStats) {
+  Responses responses(TaskState::kDone, {"hello"});
+  EXPECT_FALSE(responses.GetExecutorStats().has_value());
+
+  ExecutorStats stats{.module_name = std::string(kLlmModuleName)};
+  stats.AccumulatePlainStep(absl::Milliseconds(15));
+  responses.SetExecutorStats(stats);
+  ASSERT_TRUE(responses.GetExecutorStats().has_value());
+  EXPECT_EQ(responses.GetExecutorStats()->plain_steps(), 1);
+  EXPECT_EQ(responses.GetExecutorStats()->plain_step_time(),
+            absl::Milliseconds(15));
+
+  responses.SetExecutorStats(std::nullopt);
+  EXPECT_FALSE(responses.GetExecutorStats().has_value());
 }
 
 }  // namespace

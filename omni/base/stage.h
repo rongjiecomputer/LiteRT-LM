@@ -18,12 +18,13 @@
 #include <deque>
 #include <utility>
 
+#include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 
-namespace litert_lm::omni {
+namespace litert::omni {
 namespace internal {
 
 // Base class for Stage below with abstract methods not dependent on output
@@ -50,12 +51,23 @@ class StageBase {
   virtual bool NeedSchedule() const = 0;
 
   // Schedules and executes jobs of this stage on the current calling thread.
-  // Returns absl::NotFoundError if there are no jobs to execute.
+  // Returns `absl::NotFoundError` if there are currently no jobs ready to
+  // execute (e.g., the stage is already running, or buffered streaming inputs
+  // are not yet sufficient to form a complete chunk before end-of-stream), or
+  // `absl::OutOfRangeError` if a source stage has reached the end of the input
+  // stream and has no more outputs to produce.
   virtual absl::Status Schedule() = 0;
 
   // Indicates whether the stage's output queue contains 1 or more outputs in a
   // thread-safe manner.
   virtual bool HasOutput() const = 0;
+
+  // Flushes any remaining buffered state into the stage's output queue at the
+  // end of a stream.
+  virtual absl::Status Flush() = 0;
+
+  // Resets internal cached state and clears outputs for a new stream/session.
+  virtual void Reset() = 0;
 };
 
 }  // namespace internal
@@ -98,13 +110,9 @@ class SingleThreadedStageWithDeque : public Stage<T> {
   }
 
   absl::Status Schedule() override {
-    {
-      absl::MutexLock lock(mutex_);
-      if (state_ != State::kIdle) {
-        return absl::NotFoundError(
-            "This stage is already running or being scheduled.");
-      }
-      state_ = State::kScheduling;
+    if (!SetStateIfState(State::kIdle, State::kScheduling)) {
+      return absl::NotFoundError(
+          "This stage is already running or being scheduled.");
     }
     return ScheduleInternal();
   }
@@ -112,6 +120,16 @@ class SingleThreadedStageWithDeque : public Stage<T> {
   bool HasOutput() const override {
     absl::MutexLock lock(mutex_);
     return !outputs_.empty();
+  }
+
+  // Returns a pointer to the next available output object T without removing it
+  // from the deque, or absl::NotFoundError if no output is currently available.
+  absl::StatusOr<const T* absl_nonnull> PeekOutput() const {
+    absl::MutexLock lock(mutex_);
+    if (outputs_.empty()) {
+      return absl::NotFoundError("Deque has no output available.");
+    }
+    return &outputs_.front();
   }
 
   absl::StatusOr<T> GetOutput() override {
@@ -124,8 +142,24 @@ class SingleThreadedStageWithDeque : public Stage<T> {
     return item;
   }
 
+  absl::Status Flush() override {
+    WaitForStateThenSetState(State::kIdle, State::kRunning);
+    absl::Status status = FlushInternal();
+    SetState(State::kIdle);
+    return status;
+  }
+
+  void Reset() override {
+    WaitForStateThenSetState(State::kIdle, State::kRunning);
+    ResetInternal();
+    ClearOutputsThenSetState(State::kIdle);
+  }
+
  protected:
   enum class State { kIdle, kScheduling, kRunning };
+
+  // Subclasses can override this method to reset subclass-specific state.
+  virtual void ResetInternal() {};
 
   // Subclasses must implement this method to determine if Schedule() should be
   // called soon to process work.
@@ -140,8 +174,36 @@ class SingleThreadedStageWithDeque : public Stage<T> {
   // This method is called by Schedule() on the calling thread.
   virtual absl::Status ScheduleInternal() = 0;
 
+  // Subclasses can override this method to flush subclass-specific state.
+  virtual absl::Status FlushInternal() { return absl::OkStatus(); }
+
   void SetState(State state) {
     absl::MutexLock lock(mutex_);
+    state_ = state;
+  }
+
+  bool SetStateIfState(State expected_state, State new_state) {
+    absl::MutexLock lock(mutex_);
+    if (state_ != expected_state) {
+      return false;
+    }
+    state_ = new_state;
+    return true;
+  }
+
+  void WaitForStateThenSetState(State expected_state, State new_state) {
+    absl::MutexLock lock(mutex_);
+    auto condition = [this, expected_state] {
+      mutex_.AssertHeld();
+      return state_ == expected_state;
+    };
+    mutex_.Await(absl::Condition(&condition));
+    state_ = new_state;
+  }
+
+  void ClearOutputsThenSetState(State state) {
+    absl::MutexLock lock(mutex_);
+    outputs_.clear();
     state_ = state;
   }
 
@@ -155,6 +217,6 @@ class SingleThreadedStageWithDeque : public Stage<T> {
   std::deque<T> outputs_ ABSL_GUARDED_BY(mutex_);
 };
 
-}  // namespace litert_lm::omni
+}  // namespace litert::omni
 
 #endif  // THIRD_PARTY_ODML_LITERT_LM_OMNI_BASE_STAGE_H_

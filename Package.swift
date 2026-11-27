@@ -32,19 +32,21 @@ let package = Package(
     ),
   ],
   targets: [
-    // The Prebuilt Binary Target for iOS
+    // The Prebuilt Binary Target for iOS (Official Stable Release)
+    // For nightly builds or pinning to specific nightly dates, switch to the 'nightly' branch or see:
+    // https://github.com/google-ai-edge/LiteRT-LM/tree/main/samples/ios_and_mac#1-add-dependency
     .binaryTarget(
       name: "CLiteRTLM",
       url:
-        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.14.0/CLiteRTLM.xcframework.zip",
-      checksum: "dddac2f6713ed65eaf01c18e115d9fec22184adf575cc7856a21387e8ba937e1"
+        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.20.0/CLiteRTLM.xcframework.zip",
+      checksum: "ae6b2b2ea3e46964152110ad5bd64b754f39273add2eb4cc417bbbbd72c5e6e7"
     ),
     // The Prebuilt Binary Target for Mac
     .binaryTarget(
       name: "CLiteRTLM_mac",
       url:
-        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.14.0/CLiteRTLM_mac.xcframework.zip",
-      checksum: "450615483509aaa6d34b321fdc6862e41a224b674468ab10aff64ebe113d21b7"
+        "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.20.0/CLiteRTLM_mac.xcframework.zip",
+      checksum: "ed5943902177e8df2ec18c5a1e85b5dcb74b55e6cab84da95d0a00776fb4a270"
     ),
     // The Swift Wrapper Target
     .target(
@@ -56,11 +58,13 @@ let package = Package(
       path: "swift",
       exclude: [
         "apple_fm",
-        "CapabilitiesTests.swift",
+        "ModelInfoTests.swift",
         "EngineTests.swift",
+        "EmbeddingEngineTests.swift",
         "ConversationTests.swift",
         "ToolTests.swift",
         "MessageTests.swift",
+        "SessionTests.swift",
         "BUILD",
         "Info.plist",
       ],
@@ -78,10 +82,10 @@ let package = Package(
     ),
     // Separate test targets for each file to avoid naming conflicts:
     .testTarget(
-      name: "CapabilitiesTests",
+      name: "ModelInfoTests",
       dependencies: ["LiteRTLM"],
       path: "swift",
-      sources: ["CapabilitiesTests.swift"]
+      sources: ["ModelInfoTests.swift"]
     ),
     .testTarget(
       name: "ConversationTests",
@@ -102,10 +106,22 @@ let package = Package(
       sources: ["EngineTests.swift"]
     ),
     .testTarget(
+      name: "EmbeddingEngineTests",
+      dependencies: ["LiteRTLM"],
+      path: "swift",
+      sources: ["EmbeddingEngineTests.swift"]
+    ),
+    .testTarget(
       name: "MessageTests",
       dependencies: ["LiteRTLM"],
       path: "swift",
       sources: ["MessageTests.swift"]
+    ),
+    .testTarget(
+      name: "SessionTests",
+      dependencies: ["LiteRTLM"],
+      path: "swift",
+      sources: ["SessionTests.swift"]
     ),
   ]
 )

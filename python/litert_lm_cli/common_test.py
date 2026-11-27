@@ -82,48 +82,22 @@ class CommonTest(parameterized.TestCase):
 
 class CommonInferenceOptionsTest(parameterized.TestCase):
 
-  def test_enable_speculative_decoding_case_insensitive(self):
+  def test_enable_speculative_decoding_removed(self):
     @click.command()
     @common.common_inference_options
     def dummy_cmd(**kwargs):
-      click.echo(
-          f"speculative_decoding: {kwargs.get('enable_speculative_decoding')}"
-      )
+      self.assertNotIn('enable_speculative_decoding', kwargs)
 
     runner = CliRunner()
 
-    # Test lowercase
     result = runner.invoke(dummy_cmd, ['--enable-speculative-decoding', 'true'])
-    self.assertEqual(result.exit_code, 0)
-    self.assertIn('speculative_decoding: True', result.output)
-    self.assertIn(
-        "Warning: '--enable-speculative-decoding' is deprecated",
-        result.output,
-    )
-
-    # Test uppercase (verifies case_sensitive=False)
-    result = runner.invoke(dummy_cmd, ['--enable-speculative-decoding', 'TRUE'])
-    self.assertEqual(result.exit_code, 0)
-    self.assertIn('speculative_decoding: True', result.output)
-    self.assertIn(
-        "Warning: '--enable-speculative-decoding' is deprecated",
-        result.output,
-    )
-
-    # Test hidden from --help
-    result = runner.invoke(dummy_cmd, ['--help'])
-    self.assertEqual(result.exit_code, 0)
-    self.assertNotIn('--enable-speculative-decoding', result.output)
-
-    # Test invalid value
-    result = runner.invoke(
-        dummy_cmd, ['--enable-speculative-decoding', 'invalid']
-    )
     self.assertNotEqual(result.exit_code, 0)
     self.assertIn(
-        "Error: Invalid value for '--enable-speculative-decoding'",
-        result.output,
+        "No such option '--enable-speculative-decoding'", result.output
     )
+
+    result = runner.invoke(dummy_cmd, [])
+    self.assertEqual(result.exit_code, 0, result.output)
 
   def test_speculative_decoding_options(self):
     @click.command()
@@ -133,25 +107,31 @@ class CommonInferenceOptionsTest(parameterized.TestCase):
 
     runner = CliRunner()
 
-    # Flag mode (no value)
+    # Flag mode (no value) is "on".
     result = runner.invoke(dummy_cmd, ['--speculative-decoding'])
     self.assertEqual(result.exit_code, 0)
-    self.assertIn('speculative_decoding: True', result.output)
+    self.assertIn('speculative_decoding: on', result.output)
 
-    # Choice true mode (lowercase)
-    result = runner.invoke(dummy_cmd, ['--speculative-decoding', 'true'])
-    self.assertEqual(result.exit_code, 0)
-    self.assertIn('speculative_decoding: True', result.output)
+    for value, expected in (
+        ('on', 'on'),
+        ('off', 'off'),
+        ('adaptive', 'adaptive'),
+        ('ADAPTIVE', 'adaptive'),
+    ):
+      result = runner.invoke(dummy_cmd, ['--speculative-decoding', value])
+      self.assertEqual(result.exit_code, 0, value)
+      self.assertIn(f'speculative_decoding: {expected}', result.output)
+      self.assertNotIn('deprecated', result.output)
 
-    # Choice true mode (uppercase, case insensitive)
-    result = runner.invoke(dummy_cmd, ['--speculative-decoding', 'TRUE'])
-    self.assertEqual(result.exit_code, 0)
-    self.assertIn('speculative_decoding: True', result.output)
-
-    # Choice false mode
-    result = runner.invoke(dummy_cmd, ['--speculative-decoding', 'false'])
-    self.assertEqual(result.exit_code, 0)
-    self.assertIn('speculative_decoding: False', result.output)
+    # The deprecated true/false values map to on/off and warn.
+    for value, expected in (('true', 'on'), ('FALSE', 'off')):
+      result = runner.invoke(dummy_cmd, ['--speculative-decoding', value])
+      self.assertEqual(result.exit_code, 0, value)
+      self.assertIn(f'speculative_decoding: {expected}', result.output)
+      self.assertIn(
+          "Warning: '--speculative-decoding true/false' is deprecated",
+          result.output,
+      )
 
     # Not set mode (default is None)
     result = runner.invoke(dummy_cmd, [])
@@ -165,6 +145,23 @@ class CommonInferenceOptionsTest(parameterized.TestCase):
         "Error: Invalid value for '--speculative-decoding'",
         result.output,
     )
+
+  @parameterized.parameters(
+      (None, None),
+      (True, 'on'),
+      (False, 'off'),
+      ('true', 'on'),
+      ('false', 'off'),
+      ('on', 'on'),
+      ('OFF', 'off'),
+      ('adaptive', 'adaptive'),
+  )
+  def test_normalize_speculative_decoding(self, value, expected):
+    self.assertEqual(common.normalize_speculative_decoding(value), expected)
+
+  def test_normalize_speculative_decoding_invalid(self):
+    with self.assertRaises(ValueError):
+      common.normalize_speculative_decoding('always')
 
   def test_ringbuffers_local_attention_options(self):
     @click.command()
@@ -199,6 +196,60 @@ class CommonInferenceOptionsTest(parameterized.TestCase):
     self.assertEqual(result.exit_code, 0)
     self.assertIn('ringbuffers_local_attention: None', result.output)
 
+  def test_head_chunked_attention_mib_options(self):
+    @click.command()
+    @common.common_inference_options
+    def dummy_cmd(**kwargs):
+      val = kwargs.get('head_chunked_attention_mib')
+      click.echo(f'head_chunked_attention_mib: {val}')
+
+    runner = CliRunner()
+
+    for val in ('-1', '0', '512'):
+      result = runner.invoke(dummy_cmd, ['--head-chunked-attention-mib', val])
+      self.assertEqual(result.exit_code, 0)
+      self.assertIn(f'head_chunked_attention_mib: {val}', result.output)
+
+    result = runner.invoke(dummy_cmd, [])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('head_chunked_attention_mib: None', result.output)
+
+    result = runner.invoke(dummy_cmd, ['--head-chunked-attention-mib', 'abc'])
+    self.assertNotEqual(result.exit_code, 0)
+
+    help_result = runner.invoke(dummy_cmd, ['--help'])
+    self.assertEqual(help_result.exit_code, 0)
+    self.assertNotIn('--head-chunked-attention-mib', help_result.output)
+
+  def test_kv_cache_type_options(self):
+    @click.command()
+    @common.common_inference_options
+    def dummy_cmd(**kwargs):
+      click.echo(f"kv_cache_type: {kwargs.get('kv_cache_type')}")
+
+    runner = CliRunner()
+
+    for raw, expected in (
+        ('INT8', 'INT8'),
+        ('int8', 'INT8'),
+        ('DEFAULT', 'DEFAULT'),
+        ('default', 'DEFAULT'),
+    ):
+      result = runner.invoke(dummy_cmd, ['--kv-cache-type', raw])
+      self.assertEqual(result.exit_code, 0)
+      self.assertIn(f'kv_cache_type: {expected}', result.output)
+
+    result = runner.invoke(dummy_cmd, [])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('kv_cache_type: None', result.output)
+
+    result = runner.invoke(dummy_cmd, ['--kv-cache-type', 'fp16'])
+    self.assertNotEqual(result.exit_code, 0)
+
+    help_result = runner.invoke(dummy_cmd, ['--help'])
+    self.assertEqual(help_result.exit_code, 0)
+    self.assertNotIn('--kv-cache-type', help_result.output)
+
   def test_gpu_decode_steps_per_sync_options(self):
     @click.command()
     @common.common_inference_options
@@ -225,6 +276,39 @@ class CommonInferenceOptionsTest(parameterized.TestCase):
         "Error: Invalid value for '--gpu-decode-steps-per-sync'",
         result.output,
     )
+
+  def test_enable_ynnpack_options(self):
+    @click.command()
+    @common.common_inference_options
+    def dummy_cmd(**kwargs):
+      click.echo(f"enable_ynnpack: {kwargs.get('enable_ynnpack')}")
+
+    runner = CliRunner()
+
+    # Flag mode (no value)
+    result = runner.invoke(dummy_cmd, ['--enable-ynnpack'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('enable_ynnpack: True', result.output)
+
+    # Explicit value: true
+    result = runner.invoke(dummy_cmd, ['--enable-ynnpack', 'true'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('enable_ynnpack: True', result.output)
+
+    # Explicit value: false
+    result = runner.invoke(dummy_cmd, ['--enable-ynnpack', 'false'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('enable_ynnpack: False', result.output)
+
+    # Not set mode (default is None)
+    result = runner.invoke(dummy_cmd, [])
+    self.assertEqual(result.exit_code, 0)
+    self.assertIn('enable_ynnpack: None', result.output)
+
+    # Test hidden from --help
+    result = runner.invoke(dummy_cmd, ['--help'])
+    self.assertEqual(result.exit_code, 0)
+    self.assertNotIn('--enable-ynnpack', result.output)
 
 
 if __name__ == '__main__':

@@ -3,26 +3,43 @@
 LiteRT-LM is Google's **production-ready** orchestration layer to run LLMs with
 LiteRT, engineered for **high-performance**, **cross-platform** execution.
 
-🔗 [Product Website](https://ai.google.dev/edge/litert-lm) | 🌐✨ [Web Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/chat/index.html)
+🔗 [Product Website](https://ai.google.dev/edge/litert-lm) | 💬✨
+[Chat Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/chat/index.html) | 🔎✨ [Embedding Demo](https://google-ai-edge.github.io/LiteRT-LM/web_demos/embedding_search/index.html)
 
-## 🔥 What's New: `v0.13`
+## 🔥 What's New: v0.20.0
 
--   **Gemma4 12B Support**: LiteRT-LM now supports Gemma4 12B ([blog](https://developers.googleblog.com/bringing-gemma-4-12b-to-your-laptop-unlocking-local-agentic-workflows-with-google-ai-edge/)).
--   **LiteRT LM CLI update**: Support OpenAI API Compatible server ([doc](https://ai.google.dev/edge/litert-lm/cli/openai_server))
--   **Swift package for MacOS**: Swift package supports both macOS and iOS now.
--   **🚀 Agent skill support**: Support creating a standalone LiteRT-LM Android
-    demo app with backend selection and multi-modality support. See
-    [README.md](./agents/skills/README.md) for the example prompt.
+-   * **NPU Executor Metadata & Default Behavior Change**:
+    * Added `LlmNpuExecutorMetadata` to `ExecutorMetadata` proto and updated the
+      runtime to resolve unset NPU execution flags
+      (`enable_neon_for_npu_greedy_sampling, use_hw_masking_for_npu,
+      use_hw_cache_update_for_npu, use_hw_ple_for_npu`) from `.litertlm`
+      bundle metadata.
+    * **Behavior Change**: Handwritten NPU components now default to disabled
+      unless enabled in bundle metadata or runtime flags (except KV-cache
+      updates on ring-buffer models).
+-   * **Python 3.10 support is deprecated**. Python 3.10 reached upstream
+    end-of-life on 2026-10-01 ([PEP 619](https://peps.python.org/pep-0619/)).
+    Importing `litert_lm` on Python 3.10 now emits a `FutureWarning`.
+    **0.20.0 is the last release that supports Python 3.10**. The next release
+    (0.21.0) will require Python ≥ 3.11 and will no longer publish `cp310`
+    wheels. If you are on Python 3.10, upgrade to 3.11 or newer, or pin
+    `litert-lm==0.20.*`.
+-   * **Benchmark init time**: No longer counts engine creation twice in the C,
+    Kotlin, Swift and Python APIs and litert-lm benchmark.
+-   * **litert_lm_main**: Now stops each reply after --max_output_tokens tokens
+    when the flag is above 0.
+-   * **Reproducible .litertlm builds**: With SOURCE_DATE_EPOCH set, litert-lm-builder
+    now writes byte-identical files from the same inputs and uuid.
 
 👉 Try Gemma4-E4B with MTP on Linux, macOS, Windows or Raspberry Pi with the
 [LiteRT-LM CLI](https://ai.google.dev/edge/litert-lm/cli):
 
 ```bash
 litert-lm run  \
-   --from-huggingface-repo=litert-community/gemma-4-E2B-it-litert-lm \
+   --from-huggingface-repo=litert-community/gemma-4-E4B-it-litert-lm \
    gemma-4-E4B-it.litertlm \
    --backend=gpu \
-   --enable-speculative-decoding=true \
+   --speculative-decoding=on \
    --prompt="What is the capital of France?"
 ```
 
@@ -54,15 +71,15 @@ models immediately on your device.
 
 ### 📰 Blogs & Announcements
 
-Link                                                                                                                                                                                                            | Description
-:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------
+Link                                                                                                                                                                                                                        | Description
+:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------
 [Bringing Gemma 4 12B to your Laptop: Unlocking Local, Agentic Workflows with Google AI Edge](https://developers.googleblog.com/bringing-gemma-4-12b-to-your-laptop-unlocking-local-agentic-workflows-with-google-ai-edge/) | Bring agentic, multimodal AI capabilities to everyday laptops, enabling local data processing and visual insight generation.
-[Blazing-fast on-device GenAI with LiteRT-LM](https://developers.googleblog.com/blazing-fast-on-device-genai-with-litert-lm/)                                                                                   | Unlock Gemma 4's full potential with blazing speed and incredible efficiency using newly added Swift, JavaScript, and Flutter APIs.
-[Accelerating Gemma 4: faster inference with multi-token prediction drafters](https://blog.google/innovation-and-ai/technology/developers-tools/multi-token-prediction-gemma-4/)                                | An overview of how Multi-Token Prediction (MTP) drafters are making Gemma 4 models up to 3x faster at inference.
-[Bring state-of-the-art agentic skills to the edge with Gemma 4](https://developers.googleblog.com/bring-state-of-the-art-agentic-skills-to-the-edge-with-gemma-4/)                                             | Deploy Gemma 4 in-app and across a broader range of devices with stellar performance and broad reach using LiteRT-LM.
-[On-device GenAI in Chrome, Chromebook Plus and Pixel Watch](https://developers.googleblog.com/on-device-genai-in-chrome-chromebook-plus-and-pixel-watch-with-litert-lm/)                                       | Deploy language models on wearables and browser-based platforms using LiteRT-LM at scale.
-[On-device Function Calling in Google AI Edge Gallery](https://developers.googleblog.com/on-device-function-calling-in-google-ai-edge-gallery/)                                                                 | Explore how to fine-tune FunctionGemma and enable function calling capabilities powered by LiteRT-LM Tool Use APIs.
-[Google AI Edge small language models, multimodality, and function calling](https://developers.googleblog.com/google-ai-edge-small-language-models-multimodality-rag-function-calling/)                         | Latest insights on RAG, multimodality, and function calling for edge language models.
+[Blazing-fast on-device GenAI with LiteRT-LM](https://developers.googleblog.com/blazing-fast-on-device-genai-with-litert-lm/)                                                                                               | Unlock Gemma 4's full potential with blazing speed and incredible efficiency using newly added Swift, JavaScript, and Flutter APIs.
+[Accelerating Gemma 4: faster inference with multi-token prediction drafters](https://blog.google/innovation-and-ai/technology/developers-tools/multi-token-prediction-gemma-4/)                                            | An overview of how Multi-Token Prediction (MTP) drafters are making Gemma 4 models up to 3x faster at inference.
+[Bring state-of-the-art agentic skills to the edge with Gemma 4](https://developers.googleblog.com/bring-state-of-the-art-agentic-skills-to-the-edge-with-gemma-4/)                                                         | Deploy Gemma 4 in-app and across a broader range of devices with stellar performance and broad reach using LiteRT-LM.
+[On-device GenAI in Chrome, Chromebook Plus and Pixel Watch](https://developers.googleblog.com/on-device-genai-in-chrome-chromebook-plus-and-pixel-watch-with-litert-lm/)                                                   | Deploy language models on wearables and browser-based platforms using LiteRT-LM at scale.
+[On-device Function Calling in Google AI Edge Gallery](https://developers.googleblog.com/on-device-function-calling-in-google-ai-edge-gallery/)                                                                             | Explore how to fine-tune FunctionGemma and enable function calling capabilities powered by LiteRT-LM Tool Use APIs.
+[Google AI Edge small language models, multimodality, and function calling](https://developers.googleblog.com/google-ai-edge-small-language-models-multimodality-rag-function-calling/)                                     | Latest insights on RAG, multimodality, and function calling for edge language models.
 
 --------------------------------------------------------------------------------
 
@@ -112,31 +129,5 @@ LiteRT-LM from source. If you want to build the program from source, you should
 checkout the stable
 [![Latest Release](https://img.shields.io/github/v/release/google-ai-edge/LiteRT-LM)](https://github.com/google-ai-edge/LiteRT-LM/releases/latest)
 tag.
-
---------------------------------------------------------------------------------
-
-## 📦 Releases
-
--   **v0.13**: Support Gemma4 12B. Added Agent skill support for Android demo
-    app, OpenAI API compatible server in CLI, and MacOS support in Swift
-    package.
--   **v0.12**: Added early preview of Swift and Web JavaScript APIs, and
-    community Flutter support. Updated LiteRT-LM CLI to have full CPU and GPU
-    backend support across Linux, macOS, and Windows.
--   **v0.11**: Support Single Position Multi-token Prediction (MTP) for
-    Gemma 4. Expand LiteRT-LM CLI to run natively on Windows with CPU and GPU
-    backends.
--   **v0.10**: Deploy
-    [Gemma 4](https://blog.google/innovation-and-ai/technology/developers-tools/gemma-4/)
-    with stellar performance
-    ([blog](https://developers.googleblog.com/bring-state-of-the-art-agentic-skills-to-the-edge-with-gemma-4/))
-    and introduce [LiteRT-LM CLI](https://ai.google.dev/edge/litert-lm/cli).
--   **v0.9**: Improvements to function calling capabilities, better app
-    performance stability.
--   **v0.8**: Desktop GPU support and Multi-Modality.
--   **v0.7**: NPU acceleration for Gemma models.
-
-For a full list of releases, see
-[GitHub Releases](https://github.com/google-ai-edge/LiteRT-LM/releases).
 
 --------------------------------------------------------------------------------

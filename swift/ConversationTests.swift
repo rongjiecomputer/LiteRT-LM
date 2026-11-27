@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import XCTest
+import CLiteRTLM
 
 @testable import LiteRTLM
 
@@ -30,8 +31,9 @@ class ConversationTests: XCTestCase {
 
   override func setUp() async throws {
     try await super.setUp()
+    // swift-format-ignore
     let modelResource =
-      + "runtime/testdata/test_lm.litertlm"
+      "runtime/testdata/test_lm.litertlm"
     let modelPath = testDataPath(forResource: modelResource)
     ExperimentalFlags.optIntoExperimentalAPIs()
     ExperimentalFlags.enableBenchmark = true
@@ -45,6 +47,111 @@ class ConversationTests: XCTestCase {
   func testCreateConversationWithSystemMessageWithoutSamplerConfig() async throws {
     let config = ConversationConfig(
       systemMessage: Message("You are a helpful assistant."))
+
+    let conversation = try await self.engine.createConversation(with: config)
+    XCTAssertTrue(conversation.isAlive)
+  }
+
+  func testConversationConfigChatTemplate() {
+    let defaultConfig = ConversationConfig()
+    XCTAssertNil(defaultConfig.chatTemplate)
+
+    let customConfig = ConversationConfig(chatTemplate: "custom_template")
+    XCTAssertEqual(customConfig.chatTemplate, "custom_template")
+  }
+
+  func testConversationConfigSpeculativeDecodingConfig() {
+    let defaultConfig = ConversationConfig()
+    XCTAssertNil(defaultConfig.speculativeDecodingConfig)
+
+    for mode in [SpeculativeDecodingMode.off, .on, .adaptive] {
+      let config = ConversationConfig(
+        speculativeDecodingConfig: SpeculativeDecodingConfig(mode: mode))
+      XCTAssertEqual(config.speculativeDecodingConfig?.mode, mode)
+    }
+  }
+
+  func testSpeculativeDecodingConfigDefaults() {
+    XCTAssertNil(SpeculativeDecodingConfig().mode)
+    XCTAssertNil(SpeculativeDecodingConfig().lenience)
+  }
+
+  func testSpeculativeDecodingConfigLenience() {
+    let config = SpeculativeDecodingConfig(mode: .on, lenience: 0.25)
+    XCTAssertEqual(config.mode, .on)
+    XCTAssertEqual(config.lenience, 0.25)
+  }
+
+  func testCreateConversationWithSpeculativeLenience() async throws {
+    let config = ConversationConfig(
+      speculativeDecodingConfig: SpeculativeDecodingConfig(lenience: 0.5))
+    let conversation = try await self.engine.createConversation(with: config)
+    XCTAssertTrue(conversation.isAlive)
+  }
+
+  func testCreateConversationRejectsInvalidSpeculativeLenience() async throws {
+    let config = ConversationConfig(
+      speculativeDecodingConfig: SpeculativeDecodingConfig(lenience: 1.5))
+    do {
+      _ = try await self.engine.createConversation(with: config)
+      XCTFail("Expected an error for lenience outside [0, 1].")
+    } catch LiteRTLMError.engine(.failedToCreateSessionConfig) {
+      // Expected.
+    }
+  }
+
+  func testEngineConfigSpeculativeDecodingConfig() throws {
+    XCTAssertNil(try EngineConfig(modelPath: "model.litertlm").speculativeDecodingConfig)
+    let config = try EngineConfig(
+      modelPath: "model.litertlm",
+      speculativeDecodingConfig: SpeculativeDecodingConfig(mode: .adaptive))
+    XCTAssertEqual(config.speculativeDecodingConfig?.mode, .adaptive)
+  }
+
+  // Marked deprecated so that exercising the deprecated `enableSpeculativeDecoding` API does not
+  // emit deprecation warnings.
+  @available(*, deprecated)
+  func testConversationConfigDeprecatedEnableSpeculativeDecoding() {
+    let enabledConfig = ConversationConfig(enableSpeculativeDecoding: true)
+    XCTAssertEqual(enabledConfig.speculativeDecodingConfig?.mode, .on)
+    XCTAssertEqual(enabledConfig.enableSpeculativeDecoding, true)
+
+    let disabledConfig = ConversationConfig(enableSpeculativeDecoding: false)
+    XCTAssertEqual(disabledConfig.speculativeDecodingConfig?.mode, .off)
+    XCTAssertEqual(disabledConfig.enableSpeculativeDecoding, false)
+
+    let unsetConfig = ConversationConfig(enableSpeculativeDecoding: nil)
+    XCTAssertNil(unsetConfig.speculativeDecodingConfig)
+    XCTAssertNil(unsetConfig.enableSpeculativeDecoding)
+
+    // A mode set in `speculativeDecodingConfig` takes precedence.
+    let overriddenConfig = ConversationConfig(
+      enableSpeculativeDecoding: false,
+      speculativeDecodingConfig: SpeculativeDecodingConfig(mode: .adaptive))
+    XCTAssertEqual(overriddenConfig.speculativeDecodingConfig?.mode, .adaptive)
+    XCTAssertEqual(overriddenConfig.enableSpeculativeDecoding, false)
+
+    // Without a mode in `speculativeDecodingConfig`, the deprecated flag sets it.
+    let mergedConfig = ConversationConfig(
+      enableSpeculativeDecoding: true, speculativeDecodingConfig: SpeculativeDecodingConfig())
+    XCTAssertEqual(mergedConfig.speculativeDecodingConfig?.mode, .on)
+
+    // The non-deprecated initializer does not set the deprecated property.
+    let newApiConfig = ConversationConfig(
+      speculativeDecodingConfig: SpeculativeDecodingConfig(mode: .on))
+    XCTAssertNil(newApiConfig.enableSpeculativeDecoding)
+  }
+
+  func testSpeculativeDecodingModeCValue() {
+    XCTAssertEqual(SpeculativeDecodingMode.off.cValue, kLiteRtLmSpeculativeDecodingModeOff)
+    XCTAssertEqual(SpeculativeDecodingMode.on.cValue, kLiteRtLmSpeculativeDecodingModeOn)
+    XCTAssertEqual(
+      SpeculativeDecodingMode.adaptive.cValue, kLiteRtLmSpeculativeDecodingModeAdaptive)
+  }
+
+  func testCreateConversationWithSpeculativeDecodingOff() async throws {
+    let config = ConversationConfig(
+      speculativeDecodingConfig: SpeculativeDecodingConfig(mode: .off))
 
     let conversation = try await self.engine.createConversation(with: config)
     XCTAssertTrue(conversation.isAlive)
@@ -107,6 +214,8 @@ class ConversationTests: XCTestCase {
     default:
       XCTFail("Response should be text but received \(response.contents[0])")
     }
+    // The response ends the turn.
+    XCTAssertNotNil(response.finishReason)
   }
 
   func testSendMessageStream() async throws {
@@ -114,16 +223,19 @@ class ConversationTests: XCTestCase {
     XCTAssertTrue(conversation.isAlive)
 
     let message = Message("How are you")
-    var accumulatedText = ""
-    var chunkCount = 0
+    var chunks: [Message] = []
 
     for try await chunk in conversation.sendMessageStream(message) {
-      chunkCount += 1
-      accumulatedText += chunk.toString
+      chunks.append(chunk)
     }
-    XCTAssertEqual(chunkCount, 6)
-    XCTAssertEqual(accumulatedText, "stöstöstöstöstö mengenal")
-
+    XCTAssertEqual(chunks.count, 7)
+    XCTAssertEqual(chunks.map(\.toString).joined(), "stöstöstöstöstö mengenal")
+    // Only the last element, which has no content, ends the turn.
+    XCTAssertTrue(chunks.dropLast().allSatisfy { $0.finishReason == nil })
+    let endOfTurn = try XCTUnwrap(chunks.last)
+    XCTAssertTrue(endOfTurn.contents.isEmpty)
+    XCTAssertEqual(endOfTurn.role, .model)
+    XCTAssertNotNil(endOfTurn.finishReason)
   }
 
   func testSendMessageStreamAndCancel() async throws {
@@ -162,6 +274,19 @@ class ConversationTests: XCTestCase {
         "Expected LiteRTLMError.conversation(.invalidResponse(...)) containing 'CANCELLED', but got: \(String(describing: didReceiveError))"
       )
     }
+  }
+
+  func testFailedStreamHasNoEndOfTurn() async throws {
+    let conversation = try await self.engine.createConversation(with: ConversationConfig())
+    let stream = conversation.sendMessageStream(Message("Hello"))
+    try conversation.cancel()
+
+    do {
+      for try await chunk in stream {
+        XCTAssertNil(chunk.finishReason)
+      }
+      XCTFail("Stream should have thrown an error.")
+    } catch {}
   }
 
   func testBenchmarkInfoOnEmptyConversation() async throws {
@@ -298,6 +423,21 @@ class ConversationTests: XCTestCase {
     let rendered = try conversation.renderMessageIntoString(Message("Hello world", role: .user))
     XCTAssertFalse(rendered.isEmpty)
     XCTAssertTrue(rendered.contains("Hello world"))
+  }
+
+  func testCreateConversationWithChatTemplate() async throws {
+    let template = """
+      {%- for message in messages -%}
+        {{- '<start_of_turn>' + message.role + '\n' -}}
+        {{- message.content[0].text + '<end_of_turn>\n' -}}
+      {%- endfor -%}
+      """
+    let config = ConversationConfig(chatTemplate: template)
+    let conversation = try await self.engine.createConversation(with: config)
+    XCTAssertTrue(conversation.isAlive)
+
+    let rendered = try conversation.renderMessageIntoString(Message("How are you", role: .user))
+    XCTAssertEqual(rendered, "<start_of_turn>user\nHow are you<end_of_turn>\n")
   }
 
   func testRenderPrefaceIntoString() async throws {
@@ -504,9 +644,112 @@ class ConversationTests: XCTestCase {
     XCTAssertFalse(response.contents.isEmpty)
   }
 
+  private static let allToolChoices: [ToolChoice] = [
+    .auto(),
+    .none(),
+    .required(),
+    .forcedFunction(name: "get_weather"),
+    .allowedTools(names: ["get_weather"]),
+    .allowedTools(names: ["get_weather"], required: true),
+  ]
+
+  private func functionReferenceJson(_ name: String) -> [String: Any] {
+    return ["type": "function", "function": ["name": name]]
+  }
+
+  private func parseJsonObject(
+    _ jsonString: String, file: StaticString = #filePath, line: UInt = #line
+  ) throws -> NSDictionary {
+    let data = try XCTUnwrap(jsonString.data(using: .utf8), file: file, line: line)
+    return try XCTUnwrap(
+      JSONSerialization.jsonObject(with: data) as? NSDictionary, file: file, line: line)
+  }
+
+  func testToolChoiceJsonString() throws {
+    XCTAssertEqual(try ToolChoice.auto().jsonString(), "\"auto\"")
+    XCTAssertEqual(try ToolChoice.none().jsonString(), "\"none\"")
+    XCTAssertEqual(try ToolChoice.required().jsonString(), "\"required\"")
+    XCTAssertEqual(
+      try parseJsonObject(ToolChoice.forcedFunction(name: "get_weather").jsonString()),
+      functionReferenceJson("get_weather") as NSDictionary)
+
+    let allowedTools: [String: Any] = [
+      "mode": "auto",
+      "tools": [functionReferenceJson("get_weather"), functionReferenceJson("get_time")],
+    ]
+    XCTAssertEqual(
+      try parseJsonObject(
+        ToolChoice.allowedTools(names: ["get_weather", "get_time"]).jsonString()),
+      ["type": "allowed_tools", "allowed_tools": allowedTools] as NSDictionary)
+
+    let requiredAllowedTools: [String: Any] = [
+      "mode": "required",
+      "tools": [functionReferenceJson("get_weather")],
+    ]
+    XCTAssertEqual(
+      try parseJsonObject(
+        ToolChoice.allowedTools(names: ["get_weather"], required: true).jsonString()),
+      ["type": "allowed_tools", "allowed_tools": requiredAllowedTools] as NSDictionary)
+  }
+
+  func testToolChoiceNoneIsNotOptionalNone() {
+    // `.none()` can't be `Optional.none`, which isn't callable.
+    let toolChoice: ToolChoice? = .none()
+    XCTAssertEqual(toolChoice, ToolChoice.none())
+  }
+
+  func testSendMessageWithToolChoice() async throws {
+    // Without tools, the tool choice is not used, but it is still passed to the native layer.
+    for toolChoice in Self.allToolChoices {
+      let conversation = try await self.engine.createConversation(with: ConversationConfig())
+      let response = try await conversation.sendMessage(Message("Hello"), toolChoice: toolChoice)
+      XCTAssertFalse(response.contents.isEmpty, "toolChoice: \(toolChoice)")
+    }
+  }
+
+  func testSendMessageStreamWithToolChoice() async throws {
+    // Without tools, the tool choice is not used, but it is still passed to the native layer.
+    for toolChoice in Self.allToolChoices {
+      let conversation = try await self.engine.createConversation(with: ConversationConfig())
+      var chunkCount = 0
+      for try await _ in conversation.sendMessageStream(Message("Hello"), toolChoice: toolChoice) {
+        chunkCount += 1
+      }
+      XCTAssertGreaterThan(chunkCount, 0, "toolChoice: \(toolChoice)")
+    }
+  }
+
+  func testSendMessageWithInvalidToolChoiceThrows() async throws {
+    let conversation = try await self.engine.createConversation(with: ConversationConfig())
+    do {
+      _ = try await conversation.sendMessage(
+        Message("Hello"), toolChoice: .forcedFunction(name: ""))
+      XCTFail("Expected an error for a forced function without a name.")
+    } catch LiteRTLMError.conversation(.invalidResponse(let details)) {
+      XCTAssertTrue(
+        details.contains("litert_lm_conversation_optional_args_set_tool_choice"), details)
+    }
+  }
+
+  func testSendMessageStreamWithInvalidToolChoiceThrows() async throws {
+    let conversation = try await self.engine.createConversation(with: ConversationConfig())
+    do {
+      for try await _ in conversation.sendMessageStream(
+        Message("Hello"), toolChoice: .allowedTools(names: []))
+      {
+        XCTFail("Expected an error for allowed tools without names, but got a chunk.")
+      }
+      XCTFail("Expected an error for allowed tools without names.")
+    } catch LiteRTLMError.conversation(.invalidResponse(let details)) {
+      XCTAssertTrue(
+        details.contains("litert_lm_conversation_optional_args_set_tool_choice"), details)
+    }
+  }
+
   func testConversationTeardownAndEngineRetentionDoesNotCrash() async throws {
+    // swift-format-ignore
     let modelResource =
-      + "runtime/testdata/test_lm.litertlm"
+      "runtime/testdata/test_lm.litertlm"
     var localEngine: Engine? = Engine(
       engineConfig: try EngineConfig(
         modelPath: testDataPath(forResource: modelResource),
@@ -526,5 +769,153 @@ class ConversationTests: XCTestCase {
     // Releasing localConversation triggers Conversation.deinit, which sets handle = nil before litert_lm_conversation_delete,
     // and then releases localEngine, triggering Engine.deinit, setting handle = nil before litert_lm_engine_delete without crashing.
     localConversation = nil
+  }
+
+  func testStreamHoldingLastConversationReferenceDoesNotBlockNextStream() async throws {
+    // Only the stream holds this conversation, so its last reference falls when the stream ends.
+    let stream = try await self.engine.createConversation().sendMessageStream(Message("Hello"))
+    for try await _ in stream {}
+
+    // The next stream of the engine finishes only if the engine's callback thread is free.
+    let next = try await self.engine.createConversation()
+    let finished = expectation(description: "The next stream finished.")
+    Task.detached {
+      do {
+        for try await _ in next.sendMessageStream(Message("Hello")) {}
+      } catch {
+        XCTFail("The next stream threw: \(error)")
+      }
+      finished.fulfill()
+    }
+    await fulfillment(of: [finished], timeout: 60)
+  }
+
+  // In the next test the stream holds the conversation's last reference when it ends. That
+  // reference must not be dropped inside the stream's callback: deleting the conversation there
+  // waits for the callback's own task, holds the callback thread that every conversation of the
+  // engine shares for up to 10 minutes, and the next conversation gets no reply until then.
+
+  func testStreamWhoseReaderIsCancelledDoesNotHoldTheEngine() async throws {
+    var conversation: Conversation? = try await self.engine.createConversation(
+      with: ConversationConfig())
+    let stream = conversation!.sendMessageStream(Message("How are you"))
+    conversation = nil
+
+    let reader = Task {
+      for try await _ in stream {
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+    }
+    _ = await reader.result
+
+    try await assertNextConversationAnswers(on: self.engine)
+  }
+
+  /// A new conversation of `engine` answers within a minute.
+  private func assertNextConversationAnswers(on engine: Engine) async throws {
+    let next = try await engine.createConversation(with: ConversationConfig())
+    let answered = expectation(description: "the next conversation answers")
+    Task {
+      do {
+        let response = try await next.sendMessage(Message("How are you"))
+        XCTAssertFalse(response.contents.isEmpty)
+      } catch {
+        XCTFail("The next conversation threw: \(error)")
+      }
+      answered.fulfill()
+    }
+    await fulfillment(of: [answered], timeout: 60)
+  }
+
+  /// A tool that counts its runs.
+  private struct CountingTool: Tool {
+    static let name = "counting"
+    static let description = "A tool that counts its runs."
+    static var runs = 0
+    func run() async throws -> Any {
+      CountingTool.runs += 1
+      return "done"
+    }
+  }
+
+  func testStreamRunsToolCallAfterItsConversationIsReleased() async throws {
+    // swift-format-ignore
+    let modelResource =
+      "runtime/testdata/fake_gemma4.litertlm"
+    let localEngine = Engine(
+      engineConfig: try EngineConfig(
+        modelPath: testDataPath(forResource: modelResource),
+        maxNumTokens: 160,
+        cacheDir: NSTemporaryDirectory()
+      )
+    )
+    try await localEngine.initialize()
+    let toolCall = ToolCall(name: CountingTool.name, id: "", arguments: [:])
+    var conversation: Conversation? = try await localEngine.createConversation(
+      with: ConversationConfig(
+        initialMessages: [
+          Message("Hello"),
+          Message(contents: [], role: .model, toolCalls: [toolCall]),
+        ],
+        tools: [CountingTool()], enableResponseFormat: true))
+    CountingTool.runs = 0
+
+    // With tools, a response format applies only to a tool response. This one makes the model call
+    // the tool, so the stream needs its conversation after the caller has released it.
+    let stream = conversation!.sendMessageStream(
+      Message(contents: [.toolResponse(name: CountingTool.name, response: "done")], role: .tool),
+      responseFormat: ResponseFormat.regex(
+        pattern: "<\\|tool_call>call:counting\\{\\}<tool_call\\|>"))
+    conversation = nil
+    // This test checks that the tool ran, not how the stream ended.
+    _ = await Task { for try await _ in stream {} }.result
+
+    XCTAssertGreaterThan(CountingTool.runs, 0)
+    try await assertNextConversationAnswers(on: localEngine)
+  }
+
+  func testCloneConversationSucceeds() async throws {
+    let template = """
+      {{ bos_token }}{% for message in messages %}{{ message.content[0].text }}{% endfor %}
+      """
+    let config = ConversationConfig(
+      samplerConfig: try SamplerConfig(topK: 1, topP: 1.0, temperature: 0.0, seed: 42),
+      enableResponseFormat: true,
+      visualTokenBudget: 10,
+      chatTemplate: template
+    )
+    let conversation = try await self.engine.createConversation(with: config)
+    XCTAssertTrue(conversation.isAlive)
+
+    let firstResponse = try await conversation.sendMessage(Message("Hello"), maxOutputTokens: 2)
+    XCTAssertFalse(firstResponse.contents.isEmpty)
+    let tokenCountAfterFirst = try conversation.getTokenCount()
+    XCTAssertGreaterThan(tokenCountAfterFirst, 0)
+
+    let cloned = try conversation.clone()
+    XCTAssertTrue(cloned.isAlive)
+    XCTAssertEqual(try cloned.getTokenCount(), tokenCountAfterFirst)
+    XCTAssertEqual(
+      try cloned.renderMessageIntoString(Message("world", role: .user)),
+      try conversation.renderMessageIntoString(Message("world", role: .user))
+    )
+
+    let origSecond = try await conversation.sendMessage(Message("world"), maxOutputTokens: 2)
+    let clonedSecond = try await cloned.sendMessage(Message("world"), maxOutputTokens: 2)
+    XCTAssertEqual(origSecond.toString, clonedSecond.toString)
+  }
+
+  func testCloneConversationWorksAfterOriginalDeallocated() async throws {
+    var original: Conversation? = try await self.engine.createConversation()
+    XCTAssertTrue(original?.isAlive == true)
+
+    _ = try await original!.sendMessage(Message("Hello"), maxOutputTokens: 2)
+    let cloned = try original!.clone()
+    XCTAssertTrue(cloned.isAlive)
+
+    original = nil
+
+    let response = try await cloned.sendMessage(Message("world"), maxOutputTokens: 2)
+    XCTAssertFalse(response.contents.isEmpty)
   }
 }

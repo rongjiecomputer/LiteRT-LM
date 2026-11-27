@@ -14,122 +14,245 @@
 """Benchmark wrapper for LiteRT-LM."""
 
 import ctypes
+import dataclasses
+import threading
 
 from . import interfaces
 from ._ffi import _get_lib
+from ._ffi import call_checked
+from ._ffi import create_checked
 from ._ffi import InputDataType
+from .utils import create_c_speculative_decoding_config
+from .utils import merge_speculative_decoding_config
+from .utils import warn_enable_speculative_decoding_deprecated
 
 
+@dataclasses.dataclass
 class Benchmark(interfaces.AbstractBenchmark):
   """Benchmark wrapper for the LiteRT-LM C API."""
 
-  def run(self) -> interfaces.BenchmarkInfo:
-    lib = _get_lib()
-    model_path = self.model_path
-    backend_str = self.backend.get_name()
+  _lib: ctypes.CDLL | None = dataclasses.field(
+      default=None, init=False, repr=False, compare=False
+  )
+  _engine_ptr: int | None = dataclasses.field(
+      default=None, init=False, repr=False, compare=False
+  )
+  _in_context: bool = dataclasses.field(
+      default=False, init=False, repr=False, compare=False
+  )
+  _lock: threading.RLock = dataclasses.field(
+      default_factory=threading.RLock, init=False, repr=False, compare=False
+  )
 
-    settings = lib.litert_lm_engine_settings_create(
-        model_path,
-        backend_str,
-        None,
-        None,
+  def __post_init__(self) -> None:
+    # stacklevel=4 skips this method and the dataclass-generated `__init__`.
+    warn_enable_speculative_decoding_deprecated(
+        self.enable_speculative_decoding, stacklevel=4
     )
-    if not settings:
-      raise RuntimeError(
-          "Failed to create engine settings for benchmark"
-          f" (model_path={model_path}, backend={backend_str})"
+
+  def __enter__(self) -> "Benchmark":
+    self._in_context = True
+    return self
+
+  def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    del exc_type, exc_val, exc_tb
+    self._in_context = False
+    self.close()
+
+  def _get_or_create_engine(self) -> int:
+    with self._lock:
+      if self._engine_ptr is not None:
+        return self._engine_ptr
+
+      lib = _get_lib()
+      self._lib = lib
+      model_path = self.model_path
+      backend_str = self.backend.get_name()
+
+      settings = create_checked(
+          lib,
+          "litert_lm_engine_settings_create",
+          model_path,
+          backend_str,
+          None,
+          None,
       )
 
-    if self.activation_data_type is not None:
-      lib.litert_lm_engine_settings_set_activation_data_type(
-          settings, self.activation_data_type.value
-      )
+      try:
+        if self.activation_data_type is not None:
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_activation_data_type",
+              settings,
+              self.activation_data_type.value,
+          )
 
-    lib.litert_lm_engine_settings_enable_benchmark(settings)
-
-    if (
-        isinstance(self.backend, interfaces.CPU)
-        and self.backend.thread_count is not None
-    ):
-      lib.litert_lm_engine_settings_set_num_threads(
-          settings, self.backend.thread_count
-      )
-
-    if self.max_num_tokens is not None:
-      lib.litert_lm_engine_settings_set_max_num_tokens(
-          settings, self.max_num_tokens
-      )
-    lib.litert_lm_engine_settings_set_num_prefill_tokens(
-        settings, self.prefill_tokens
-    )
-    lib.litert_lm_engine_settings_set_num_decode_tokens(
-        settings, self.decode_tokens
-    )
-    if self.cache_dir:
-      lib.litert_lm_engine_settings_set_cache_dir(settings, self.cache_dir)
-    if self.enable_speculative_decoding is not None:
-      lib.litert_lm_engine_settings_set_enable_speculative_decoding(
-          settings, self.enable_speculative_decoding
-      )
-    if isinstance(self.backend, interfaces.GPU):
-      if self.backend.gpu_decode_steps_per_sync is not None:
-        lib.litert_lm_engine_settings_set_gpu_decode_steps_per_sync(
-            settings, self.backend.gpu_decode_steps_per_sync
+        call_checked(
+            lib, "litert_lm_engine_settings_enable_benchmark", settings
         )
-      # When benchmarking, we should wait the initialization to complete to make
-      # sure the timing of prefill is correct.
-      # TODO(litertlm@): This should be set to True whenever benchmarking with
-      # GPU backend.
-      lib.litert_lm_engine_settings_set_gpu_wait_for_weight_uploads(
-          settings, True
-      )
-    if self.use_ringbuffers_local_attention is not None:
-      lib.litert_lm_engine_settings_set_use_ringbuffers_local_attention(
-          settings, self.use_ringbuffers_local_attention
-      )
 
-    engine_ptr = lib.litert_lm_engine_create(settings)
-    lib.litert_lm_engine_settings_delete(settings)
+        if (
+            isinstance(self.backend, interfaces.Backend.NPU)
+            and self.backend.litert_dispatch_lib_dir
+        ):
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
+              settings,
+              self.backend.litert_dispatch_lib_dir,
+          )
 
-    if not engine_ptr:
-      raise RuntimeError(
-          f"Failed to create engine for benchmark (model_path={model_path},"
-          f" backend={backend_str})"
-      )
+        if (
+            isinstance(self.backend, interfaces.CPU)
+            and self.backend.thread_count is not None
+        ):
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_num_threads",
+              settings,
+              self.backend.thread_count,
+          )
 
-    session_ptr = lib.litert_lm_engine_create_session(engine_ptr, None)
-    if not session_ptr:
-      lib.litert_lm_engine_delete(engine_ptr)
-      raise RuntimeError(
-          f"Failed to create session for benchmark (model_path={model_path})"
-      )
+        if self.max_num_tokens is not None:
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_max_num_tokens",
+              settings,
+              self.max_num_tokens,
+          )
+        call_checked(
+            lib,
+            "litert_lm_engine_settings_set_num_prefill_tokens",
+            settings,
+            self.prefill_tokens,
+        )
+        call_checked(
+            lib,
+            "litert_lm_engine_settings_set_num_decode_tokens",
+            settings,
+            self.decode_tokens,
+        )
+        if self.cache_dir:
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_cache_dir",
+              settings,
+              self.cache_dir,
+          )
+        speculative_decoding_config = merge_speculative_decoding_config(
+            self.enable_speculative_decoding, self.speculative_decoding_config
+        )
+        if speculative_decoding_config is not None:
+          c_config = create_c_speculative_decoding_config(
+              lib, speculative_decoding_config
+          )
+          try:
+            call_checked(
+                lib,
+                "litert_lm_engine_settings_set_speculative_decoding_config",
+                settings,
+                c_config,
+            )
+          finally:
+            lib.litert_lm_speculative_decoding_config_delete(c_config)
+        if isinstance(self.backend, interfaces.GPU):
+          if self.backend.gpu_decode_steps_per_sync is not None:
+            call_checked(
+                lib,
+                "litert_lm_engine_settings_set_gpu_decode_steps_per_sync",
+                settings,
+                self.backend.gpu_decode_steps_per_sync,
+            )
+          # When benchmarking, we should wait the initialization to complete to
+          # make sure the timing of prefill is correct.
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_gpu_wait_for_weight_uploads",
+              settings,
+              True,
+          )
+        if self.use_ringbuffers_local_attention is not None:
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_use_ringbuffers_local_attention",
+              settings,
+              self.use_ringbuffers_local_attention,
+          )
+        if self.head_chunked_attention_mib is not None:
+          call_checked(
+              lib,
+              "litert_lm_experimental_engine_settings_set_head_chunked_attention_mib",
+              settings,
+              self.head_chunked_attention_mib,
+          )
+        if self.kv_cache_type is not None:
+          call_checked(
+              lib,
+              "litert_lm_experimental_engine_settings_set_kv_cache_type",
+              settings,
+              self.kv_cache_type.value,
+          )
+        if self.enable_ynnpack is not None:
+          call_checked(
+              lib,
+              "litert_lm_engine_settings_set_enable_ynnpack",
+              settings,
+              self.enable_ynnpack,
+          )
 
-    prompt = self.prompt.encode("utf-8")
-    input_ptr = lib.litert_lm_input_data_create(
-        InputDataType.TEXT, prompt, len(prompt)
-    )
-    if not input_ptr:
-      lib.litert_lm_session_delete(session_ptr)
-      lib.litert_lm_engine_delete(engine_ptr)
-      raise RuntimeError("Failed to create input data")
+        self._engine_ptr = create_checked(
+            lib, "litert_lm_engine_create", settings
+        )
+      finally:
+        lib.litert_lm_engine_settings_delete(settings)
 
-    inputs = (ctypes.c_void_p * 1)(input_ptr)
+      return self._engine_ptr
+
+  def close(self) -> None:
+    with self._lock:
+      engine_ptr, self._engine_ptr = self._engine_ptr, None
+      lib = self._lib
+    if engine_ptr and lib:
+      try:
+        lib.litert_lm_engine_delete(engine_ptr)
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+  def run(self) -> interfaces.BenchmarkInfo:
+    engine_ptr = self._get_or_create_engine()
+    lib = self._lib
+    assert lib is not None
 
     try:
-      responses = lib.litert_lm_session_generate_content(session_ptr, inputs, 1)
-      if responses:
-        lib.litert_lm_responses_delete(responses)
+      session_ptr = create_checked(
+          lib, "litert_lm_engine_create_session", engine_ptr, None
+      )
+      try:
+        prompt = self.prompt.encode("utf-8")
+        input_ptr = create_checked(
+            lib,
+            "litert_lm_input_data_create",
+            InputDataType.TEXT,
+            prompt,
+            len(prompt),
+        )
+        try:
+          inputs = (ctypes.c_void_p * 1)(input_ptr)
+          responses = create_checked(
+              lib, "litert_lm_session_generate_content", session_ptr, inputs, 1
+          )
+          lib.litert_lm_responses_delete(responses)
+          info_ptr = create_checked(
+              lib, "litert_lm_session_get_benchmark_info", session_ptr
+          )
+          try:
+            return interfaces.create_benchmark_info(lib, info_ptr)
+          finally:
+            lib.litert_lm_benchmark_info_delete(info_ptr)
+        finally:
+          lib.litert_lm_input_data_delete(input_ptr)
+      finally:
+        lib.litert_lm_session_delete(session_ptr)
     finally:
-      lib.litert_lm_input_data_delete(input_ptr)
-
-    info_ptr = lib.litert_lm_session_get_benchmark_info(session_ptr)
-    if not info_ptr:
-      lib.litert_lm_session_delete(session_ptr)
-      lib.litert_lm_engine_delete(engine_ptr)
-      raise RuntimeError("Failed to get benchmark info")
-
-    info = interfaces.create_benchmark_info(lib, info_ptr)
-    lib.litert_lm_benchmark_info_delete(info_ptr)
-    lib.litert_lm_session_delete(session_ptr)
-    lib.litert_lm_engine_delete(engine_ptr)
-    return info
+      if not self._in_context:
+        self.close()

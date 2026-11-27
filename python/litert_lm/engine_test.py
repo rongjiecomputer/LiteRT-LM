@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
+import ctypes
+import os
 import pathlib
+import sys
+import types
 from unittest import mock
 import warnings
 
@@ -39,24 +44,19 @@ class LiteRtLmTestBase(parameterized.TestCase):
         / "litert_lm/runtime/testdata/test_lm.litertlm"
     )
 
-  def _create_engine(self, max_num_tokens=10, enable_benchmark=False):
+  def _create_engine(self, max_num_tokens=10, enable_benchmark=False, **kwargs):
     return litert_lm.Engine(
         self.model_path,
         litert_lm.Backend.CPU(),
         max_num_tokens=max_num_tokens,
         cache_dir=":nocache",
         enable_benchmark=enable_benchmark,
+        **kwargs,
     )
 
   @classmethod
   def _extract_text(cls, stream):
-    text_pieces = []
-    for chunk in stream:
-      content_list = chunk.get("content", [])
-      for item in content_list:
-        if item.get("type") == "text":
-          text_pieces.append(item.get("text", ""))
-    return text_pieces
+    return [str(chunk) for chunk in stream if str(chunk)]
 
 
 class EngineTest(LiteRtLmTestBase):
@@ -67,9 +67,176 @@ class EngineTest(LiteRtLmTestBase):
 
   def test_engine_init_fail(self):
     with self.assertRaisesRegex(
-        RuntimeError, "Failed to create LiteRT-LM engine for /non/existent/path"
+        RuntimeError,
+        r"litert_lm_engine_create failed with status \w+ \(\d+\): .+",
     ):
       litert_lm.Engine("/non/existent/path")
+
+  def test_create_checked_raises_with_last_error_message(self):
+    lib = litert_lm._ffi._get_lib()
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"litert_lm_engine_create_session failed with status"
+        r" INVALID_ARGUMENT \(3\): .+",
+    ):
+      litert_lm._ffi.create_checked(
+          lib, "litert_lm_engine_create_session", None, None
+      )
+
+  def test_call_checked_raises_with_last_error_message(self):
+    lib = litert_lm._ffi._get_lib()
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"litert_lm_engine_settings_set_num_threads failed with status"
+        r" INVALID_ARGUMENT \(3\): .+",
+    ):
+      litert_lm._ffi.call_checked(
+          lib, "litert_lm_engine_settings_set_num_threads", None, 4
+      )
+
+  def test_set_min_log_severity_invalid_raises(self):
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"litert_lm_set_min_log_level failed with status INVALID_ARGUMENT"
+        r" \(3\): Unknown LiteRtLmLogSeverity",
+    ):
+      # 6 is within the value range of LiteRtLmLogSeverity but is not a named
+      # enumerator. Values outside the range are undefined behavior in C++.
+      litert_lm._ffi.set_min_log_severity(6)  # pyrefly: ignore[bad-argument-type]
+
+  def test_constraint_provider_is_passed_by_value(self):
+    lib = litert_lm._ffi._get_lib()
+    config = litert_lm._ffi.create_checked(
+        lib, "litert_lm_conversation_config_create"
+    )
+    try:
+      for provider in litert_lm.LiteRtLmConstraintProviderType:
+        litert_lm._ffi.call_checked(
+            lib,
+            "litert_lm_conversation_config_set_constraint_provider",
+            config,
+            provider.value,
+        )
+    finally:
+      lib.litert_lm_conversation_config_delete(config)
+
+  def test_constraint_provider_rejects_unknown_value(self):
+    lib = litert_lm._ffi._get_lib()
+    config = litert_lm._ffi.create_checked(
+        lib, "litert_lm_conversation_config_create"
+    )
+    try:
+      # A C caller can pass any int, so the library must reject values that
+      # are not declared enumerators. C++ tests can't pass them without
+      # undefined behavior, because every value in the enum's range is
+      # declared.
+      with self.assertRaisesRegex(
+          RuntimeError,
+          r"litert_lm_conversation_config_set_constraint_provider failed with"
+          r" status INVALID_ARGUMENT \(3\): Unknown"
+          r" LiteRtLmConstraintProviderType",
+      ):
+        litert_lm._ffi.call_checked(
+            lib,
+            "litert_lm_conversation_config_set_constraint_provider",
+            config,
+            2,
+        )
+    finally:
+      lib.litert_lm_conversation_config_delete(config)
+
+  def test_check_status_unknown_code(self):
+    lib = litert_lm._ffi._get_lib()
+    litert_lm._ffi.check_status(lib, "some_function", 0)
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"some_function failed with status UNKNOWN_STATUS_CODE \(1234\)",
+    ):
+      litert_lm._ffi.check_status(lib, "some_function", 1234)
+
+  def test_register_windows_dll_dir_posix_noop(self):
+    orig_dirs = list(litert_lm._ffi._DLL_DIRS)
+    with mock.patch.object(os, "name", "posix"):
+      with mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+        litert_lm._ffi._register_windows_dll_dir("/path/to/liblitert-lm.so")
+        self.assertEqual(os.environ["PATH"], "/usr/bin")
+        self.assertEqual(litert_lm._ffi._DLL_DIRS, orig_dirs)
+
+  def test_register_windows_dll_dir_nt(self):
+    fake_handle = object()
+    mock_add_dll_dir = mock.Mock(return_value=fake_handle)
+    test_lib_path = r"C:\fake\dir\litert-lm.dll"
+    expected_dir = os.path.dirname(os.path.abspath(test_lib_path))
+
+    with mock.patch.object(os, "name", "nt"):
+      with mock.patch.object(
+          os, "add_dll_directory", mock_add_dll_dir, create=True
+      ):
+        with mock.patch.dict(
+            os.environ, {"PATH": r"C:\Windows\system32"}, clear=True
+        ):
+          with mock.patch.object(litert_lm._ffi, "_DLL_DIRS", []):
+            litert_lm._ffi._register_windows_dll_dir(test_lib_path)
+            mock_add_dll_dir.assert_called_once_with(expected_dir)
+            self.assertEqual(litert_lm._ffi._DLL_DIRS, [fake_handle])
+            self.assertEqual(
+                os.environ["PATH"],
+                f"{expected_dir}{os.pathsep}C:\\Windows\\system32",
+            )
+
+            # Calling again with the same directory should not duplicate it in
+            # PATH.
+            litert_lm._ffi._register_windows_dll_dir(test_lib_path)
+            self.assertEqual(
+                os.environ["PATH"],
+                f"{expected_dir}{os.pathsep}C:\\Windows\\system32",
+            )
+
+  def test_engine_init_setter_failure_raises_and_frees_settings(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_delete = lib.litert_lm_engine_settings_delete
+    self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_max_num_tokens",
+            autospec=True,
+            return_value=litert_lm._ffi.StatusCode.INTERNAL,
+        )
+    )
+    mock_delete = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_delete",
+            autospec=True,
+            side_effect=orig_delete,
+        )
+    )
+
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"litert_lm_engine_settings_set_max_num_tokens failed with status"
+        r" INTERNAL \(13\)",
+    ):
+      self._create_engine(max_num_tokens=10)
+    mock_delete.assert_called_once()
+
+  def test_create_conversation_setter_failure_raises(self):
+    engine = self._create_engine()
+    lib = litert_lm._ffi._get_lib()
+    self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_conversation_config_set_system_message",
+            autospec=True,
+            return_value=litert_lm._ffi.StatusCode.INVALID_ARGUMENT,
+        )
+    )
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"litert_lm_conversation_config_set_system_message failed with status"
+        r" INVALID_ARGUMENT \(3\)",
+    ):
+      engine.create_conversation(system_message="hi")
 
   def test_backend_cpu_equality(self):
     cpu_default = litert_lm.Backend.CPU()
@@ -143,6 +310,315 @@ class EngineTest(LiteRtLmTestBase):
 
     mock_set_ringbuffers.assert_called_once_with(mock.ANY, True)
 
+  def test_engine_init_with_head_chunked_attention_mib(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = (
+        lib.litert_lm_experimental_engine_settings_set_head_chunked_attention_mib
+    )
+
+    mock_set_head_chunked = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_experimental_engine_settings_set_head_chunked_attention_mib",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    # Default (None) does not call the C setter.
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    mock_set_head_chunked.assert_not_called()
+
+    for value in (-1, 0, 512):
+      mock_set_head_chunked.reset_mock()
+      litert_lm.Engine(
+          self.model_path,
+          backend=litert_lm.Backend.CPU(),
+          head_chunked_attention_mib=value,
+          cache_dir=":nocache",
+      )
+      mock_set_head_chunked.assert_called_once_with(mock.ANY, value)
+
+  def test_kv_cache_type_from_str(self):
+    self.assertEqual(
+        litert_lm.KvCacheType.from_str("DEFAULT"),
+        litert_lm.KvCacheType.DEFAULT,
+    )
+    self.assertEqual(
+        litert_lm.KvCacheType.from_str("default"),
+        litert_lm.KvCacheType.DEFAULT,
+    )
+    self.assertEqual(
+        litert_lm.KvCacheType.from_str("INT8"),
+        litert_lm.KvCacheType.INT8,
+    )
+    self.assertEqual(
+        litert_lm.KvCacheType.from_str("int8"),
+        litert_lm.KvCacheType.INT8,
+    )
+    self.assertIsNone(litert_lm.KvCacheType.from_str("invalid"))
+
+  def test_engine_init_with_kv_cache_type(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_experimental_engine_settings_set_kv_cache_type
+
+    mock_set_kv_cache_type = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_experimental_engine_settings_set_kv_cache_type",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    mock_set_kv_cache_type.assert_not_called()
+
+    for value in (
+        litert_lm.KvCacheType.DEFAULT,
+        litert_lm.KvCacheType.INT8,
+    ):
+      mock_set_kv_cache_type.reset_mock()
+      litert_lm.Engine(
+          self.model_path,
+          backend=litert_lm.Backend.CPU(),
+          kv_cache_type=value,
+          cache_dir=":nocache",
+      )
+      mock_set_kv_cache_type.assert_called_once_with(mock.ANY, value.value)
+
+  def test_engine_init_with_selected_signatures(self):
+    lib = litert_lm._ffi._get_lib()
+    selections = []
+
+    def fake_set_selected_signatures(settings, signatures, num_signatures):
+      del settings
+      selections.append(
+          [signatures[i].decode("utf-8") for i in range(num_signatures)]
+      )
+      return 0  # kLiteRtLmStatusOk
+
+    self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_selected_signatures",
+            side_effect=fake_set_selected_signatures,
+        )
+    )
+
+    # Default should not select signatures.
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    self.assertEqual(selections, [])
+
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        selected_signatures=["prefill_1024", "decode"],
+        cache_dir=":nocache",
+    )
+    self.assertEqual(selections, [["prefill_1024", "decode"]])
+
+  def test_engine_init_with_selected_signatures_str_raises(self):
+    with self.assertRaises(TypeError):
+      litert_lm.Engine(
+          self.model_path,
+          backend=litert_lm.Backend.CPU(),
+          selected_signatures="decode",
+          cache_dir=":nocache",
+      )
+
+  def test_engine_init_with_empty_selected_signatures_raises(self):
+    # An explicit empty selection is forwarded to the C API, which rejects it,
+    # rather than silently falling back to all of the model's signatures.
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"litert_lm_engine_settings_set_selected_signatures failed with status"
+        r" INVALID_ARGUMENT \(3\): .+",
+    ):
+      litert_lm.Engine(
+          self.model_path,
+          backend=litert_lm.Backend.CPU(),
+          selected_signatures=[],
+          cache_dir=":nocache",
+      )
+
+  def test_engine_init_with_enable_ynnpack(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_engine_settings_set_enable_ynnpack
+
+    mock_set_enable_ynnpack = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_enable_ynnpack",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    # Default should not call set_enable_ynnpack.
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    mock_set_enable_ynnpack.assert_not_called()
+
+    # enable_ynnpack=True (succeeds if YNNPACK is compiled into the build,
+    # or raises RuntimeError when YNNPACK is excluded at build time).
+    try:
+      litert_lm.Engine(
+          self.model_path,
+          backend=litert_lm.Backend.CPU(),
+          enable_ynnpack=True,
+          cache_dir=":nocache",
+      )
+    except RuntimeError:
+      pass
+    mock_set_enable_ynnpack.assert_called_once_with(mock.ANY, True)
+    mock_set_enable_ynnpack.reset_mock()
+
+    # enable_ynnpack=False
+    litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        enable_ynnpack=False,
+        cache_dir=":nocache",
+    )
+    mock_set_enable_ynnpack.assert_called_once_with(mock.ANY, False)
+
+  def test_engine_init_with_enable_debugger(self):
+    self.assertIsNone(litert_lm.ExperimentalFlags.enable_debugger)
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_experimental_engine_settings_set_enable_debugger
+
+    mock_set_enable_debugger = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_experimental_engine_settings_set_enable_debugger",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    # Default should not call set_enable_debugger.
+    engine = litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    )
+    self.assertIsNone(engine._enable_debugger)
+    mock_set_enable_debugger.assert_not_called()
+
+    for enable_debugger in (True, False):
+      with self.subTest(enable_debugger=enable_debugger):
+        with mock.patch.object(
+            litert_lm.ExperimentalFlags,
+            "enable_debugger",
+            enable_debugger,
+        ):
+          engine = litert_lm.Engine(
+              self.model_path,
+              backend=litert_lm.Backend.CPU(),
+              cache_dir=self.create_tempdir().full_path,
+          )
+        self.assertEqual(engine._enable_debugger, enable_debugger)
+        mock_set_enable_debugger.assert_called_once_with(
+            mock.ANY, enable_debugger
+        )
+        mock_set_enable_debugger.reset_mock()
+
+  def test_engine_init_with_max_vision_tokens_per_image(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_engine_settings_set_max_vision_tokens_per_image
+
+    mock_set_max_vision_tokens = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_max_vision_tokens_per_image",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    # Default should not call set_max_vision_tokens_per_image.
+    with litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        cache_dir=":nocache",
+    ) as engine:
+      self.assertIsNone(engine.max_vision_tokens_per_image)
+    mock_set_max_vision_tokens.assert_not_called()
+
+    with litert_lm.Engine(
+        self.model_path,
+        backend=litert_lm.Backend.CPU(),
+        max_vision_tokens_per_image=70,
+        cache_dir=":nocache",
+    ) as engine:
+      self.assertEqual(engine.max_vision_tokens_per_image, 70)
+    mock_set_max_vision_tokens.assert_called_once_with(mock.ANY, 70)
+
+  def test_create_conversation_with_visual_token_budget(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_conversation_optional_args_set_visual_token_budget
+
+    mock_set_visual_token_budget = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_conversation_optional_args_set_visual_token_budget",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    with self.subTest("unset_budget_is_not_sent"):
+      with (
+          self._create_engine() as engine,
+          engine.create_conversation() as conversation,
+      ):
+        conversation.send_message("Hello world!")
+      mock_set_visual_token_budget.assert_not_called()
+
+    # Bind before entering: `with ... as engine` is typed as AbstractEngine,
+    # whose create_conversation() does not accept visual_token_budget.
+    engine = litert_lm.Engine(
+        self.model_path,
+        litert_lm.Backend.CPU(),
+        max_num_tokens=10,
+        max_vision_tokens_per_image=280,
+        cache_dir=":nocache",
+    )
+    with engine:
+      with self.subTest("engine_max_is_not_used_as_default"):
+        mock_set_visual_token_budget.reset_mock()
+        with engine.create_conversation() as conversation:
+          conversation.send_message("Hello world!")
+        mock_set_visual_token_budget.assert_not_called()
+
+      with self.subTest("send_message"):
+        mock_set_visual_token_budget.reset_mock()
+        with engine.create_conversation(visual_token_budget=70) as conversation:
+          conversation.send_message("Hello world!")
+        mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
+
+      with self.subTest("send_message_async"):
+        mock_set_visual_token_budget.reset_mock()
+        with engine.create_conversation(visual_token_budget=70) as conversation:
+          self._extract_text(conversation.send_message_async("Hello world!"))
+        mock_set_visual_token_budget.assert_called_once_with(mock.ANY, 70)
+
   @mock.patch("sys.platform", "win32")
   def test_engine_init_with_npu_backend(self):
     lib = litert_lm._ffi._get_lib()
@@ -175,12 +651,72 @@ class EngineTest(LiteRtLmTestBase):
 
             mock_set_dir.assert_called_once_with(mock.ANY, "my_custom_dir")
 
+  @mock.patch("sys.platform", "win32")
+  def test_benchmark_init_with_npu_backend(self):
+    lib = litert_lm._ffi._get_lib()
+    if hasattr(lib, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"):
+      orig_set_dir = lib.litert_lm_engine_settings_set_litert_dispatch_lib_dir
+
+      mock_ov = mock.MagicMock()
+      mock_ov.__file__ = "path/to/openvino/__init__.py"
+      mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
+
+      with mock.patch.object(
+          lib,
+          "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
+          autospec=True,
+          side_effect=orig_set_dir,
+      ) as mock_set_dir:
+        with mock.patch.dict("sys.modules", {"openvino": mock_ov}):
+          with mock.patch("importlib.resources.files") as unused_mock_files:
+            try:
+              npu = litert_lm.Backend.NPU(
+                  litert_dispatch_lib_dir="my_custom_dir"
+              )
+              litert_lm.Benchmark(
+                  self.model_path,
+                  npu,
+                  prefill_tokens=10,
+                  decode_tokens=10,
+                  cache_dir=":nocache",
+              ).run()
+            except RuntimeError:
+              pass
+
+            mock_set_dir.assert_called_once_with(mock.ANY, "my_custom_dir")
+
+  def test_benchmark_init_with_npu_backend_empty_dir(self):
+    lib = litert_lm._ffi._get_lib()
+    if hasattr(lib, "litert_lm_engine_settings_set_litert_dispatch_lib_dir"):
+      orig_set_dir = lib.litert_lm_engine_settings_set_litert_dispatch_lib_dir
+
+      with mock.patch.object(
+          lib,
+          "litert_lm_engine_settings_set_litert_dispatch_lib_dir",
+          autospec=True,
+          side_effect=orig_set_dir,
+      ) as mock_set_dir:
+        try:
+          npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir="")
+          litert_lm.Benchmark(
+              self.model_path,
+              npu,
+              prefill_tokens=10,
+              decode_tokens=10,
+              cache_dir=":nocache",
+          ).run()
+        except RuntimeError:
+          pass
+
+        mock_set_dir.assert_not_called()
+
   @mock.patch("sys.platform", "linux")
   def test_npu_backend_non_windows(self):
     with self.assertRaisesRegex(
         RuntimeError,
-        "NPU is supported only for Intel OpenVINO on Windows. Current"
-        " platform is 'linux'.",
+        "NPU is supported only for NVIDIA TensorRT-RTX and for Intel OpenVINO"
+        " on Windows. NVIDIA's dispatch library or driver was not found."
+        " Current platform is 'linux'.",
     ):
       litert_lm.Backend.NPU()
 
@@ -189,7 +725,7 @@ class EngineTest(LiteRtLmTestBase):
     with mock.patch.dict("sys.modules", {"openvino": None}):
       with self.assertRaisesRegex(
           RuntimeError,
-          "NPU is supported only for Intel OpenVINO on Windows. Failed to"
+          "NVIDIA's dispatch library or driver was not found. Failed to"
           " import the 'openvino' package. Please ensure 'openvino' is"
           " installed.",
       ):
@@ -202,7 +738,7 @@ class EngineTest(LiteRtLmTestBase):
     with mock.patch.dict("sys.modules", {"openvino": mock_ov}):
       with self.assertRaisesRegex(
           RuntimeError,
-          "NPU is supported only for Intel OpenVINO on Windows. No NPU"
+          "NVIDIA's dispatch library or driver was not found. No NPU"
           r" device detected by OpenVINO \(available devices: \['CPU',"
           r" 'GPU'\]\).",
       ):
@@ -214,21 +750,291 @@ class EngineTest(LiteRtLmTestBase):
     mock_ov.__file__ = "path/to/openvino/__init__.py"
     mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
 
-    mock_path = mock.MagicMock()
-    mock_path.__truediv__.return_value = "mocked_resolved_path"
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
 
-    with mock.patch.dict("sys.modules", {"openvino": mock_ov}):
-      with mock.patch("importlib.resources.files") as mock_files:
-        mock_files.return_value = mock_path
-        npu = litert_lm.Backend.NPU()
+    with (
+        mock.patch.dict("sys.modules", {"openvino": mock_ov}),
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+        mock.patch("importlib.resources.files") as mock_files,
+    ):
+      mock_files.return_value = package_dir
+      npu = litert_lm.Backend.NPU()
 
-        mock_files.assert_called_once_with(
-            "litert_lm"
+      mock_files.assert_called_with(
+          "litert_lm"
+      )
+      self.assertEqual(
+          npu.litert_dispatch_lib_dir,
+          str(package_dir / "vendors/intel_openvino/dispatch/"),
+      )
+      expected_libs_dir = os.path.join("path/to/openvino", "libs")
+      self.assertEqual(
+          os.environ["PATH"], f"/usr/bin{os.pathsep}{expected_libs_dir}"
+      )
+
+  @mock.patch("sys.platform", "win32")
+  def test_npu_backend_windows_openvino_path_deduplication(self):
+    mock_ov = mock.MagicMock()
+    mock_ov.__file__ = "path/to/openvino/__init__.py"
+    mock_ov.Core.return_value.available_devices = ["CPU", "NPU"]
+
+    package_dir = pathlib.Path(self.create_tempdir().full_path)
+    expected_libs_dir = os.path.join("path/to/openvino", "libs")
+
+    with (
+        mock.patch.dict("sys.modules", {"openvino": mock_ov}),
+        mock.patch("importlib.resources.files", return_value=package_dir),
+    ):
+      with mock.patch.dict(os.environ, {}, clear=True):
+        litert_lm.Backend.NPU()
+        self.assertEqual(os.environ["PATH"], expected_libs_dir)
+        litert_lm.Backend.NPU()
+        self.assertEqual(os.environ["PATH"], expected_libs_dir)
+
+      prefix_match_dir = f"{expected_libs_dir}_extra"
+      with mock.patch.dict(
+          os.environ, {"PATH": prefix_match_dir}, clear=True
+      ):
+        litert_lm.Backend.NPU()
+        litert_lm.Backend.NPU()
+        self.assertEqual(
+            os.environ["PATH"],
+            f"{prefix_match_dir}{os.pathsep}{expected_libs_dir}",
         )
-        mock_path.__truediv__.assert_called_once_with(
-            "vendors/intel_openvino/dispatch/"
+
+  def _install_nvidia_dispatch_lib(self) -> pathlib.Path:
+    """Returns a directory with NVIDIA's dispatch library installed."""
+    lib_dir = pathlib.Path(self.create_tempdir().full_path)
+    (lib_dir / "libLiteRtDispatch_Nvidia.so").touch()
+    return lib_dir
+
+  def _install_nvidia_sdk(self, lib_dir: pathlib.Path | None) -> None:
+    """Installs an ai_edge_litert_sdk_nvidia package that holds `lib_dir`."""
+    self.enter_context(
+        mock.patch.dict(
+            sys.modules,
+            {
+                "ai_edge_litert_sdk_nvidia": types.SimpleNamespace(
+                    get_dispatch_lib_dir=lambda: lib_dir
+                )
+            },
         )
-        self.assertEqual(npu.litert_dispatch_lib_dir, "mocked_resolved_path")
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="linux",
+          platform="linux",
+          driver_lib="libcuda.so.1",
+      ),
+      dict(
+          testcase_name="windows",
+          platform="win32",
+          driver_lib="nvcuda.dll",
+      ),
+  )
+  def test_npu_backend_finds_nvidia(self, platform: str, driver_lib: str):
+    lib_dir = self._install_nvidia_dispatch_lib()
+    self._install_nvidia_sdk(lib_dir)
+
+    with (
+        mock.patch.object(sys, "platform", platform),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+    ):
+      npu = litert_lm.Backend.NPU()
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(lib_dir))
+    mock_cdll.assert_called_once_with(driver_lib)
+
+  def test_npu_backend_nvidia_sdk_without_libs(self):
+    self._install_nvidia_sdk(None)
+
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+        self.assertRaisesRegex(
+            RuntimeError,
+            "NVIDIA's dispatch library or driver was not found. Current"
+            " platform is 'linux'.",
+        ),
+    ):
+      litert_lm.Backend.NPU()
+
+    mock_cdll.assert_not_called()
+
+  def test_npu_backend_prefers_nvidia_to_openvino(self):
+    lib_dir = self._install_nvidia_dispatch_lib()
+    self._install_nvidia_sdk(lib_dir)
+    fake_openvino = types.SimpleNamespace(
+        __file__="path/to/openvino/__init__.py",
+        Core=lambda: types.SimpleNamespace(available_devices=["CPU", "NPU"]),
+    )
+
+    with (
+        mock.patch.object(sys, "platform", "win32"),
+        mock.patch.dict(sys.modules, {"openvino": fake_openvino}),
+        mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True),
+        mock.patch.object(ctypes, "CDLL", autospec=True),
+    ):
+      npu = litert_lm.Backend.NPU()
+      path = os.environ["PATH"]
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, str(lib_dir))
+    self.assertEqual(path, "/usr/bin")
+
+  def test_npu_backend_nvidia_without_driver(self):
+    self._install_nvidia_sdk(self._install_nvidia_dispatch_lib())
+
+    with (
+        mock.patch.object(sys, "platform", "linux"),
+        mock.patch.object(
+            ctypes, "CDLL", autospec=True, side_effect=OSError("no such file")
+        ),
+        self.assertLogs(level="WARNING") as logs,
+        self.assertRaisesRegex(
+            RuntimeError,
+            "NVIDIA's dispatch library or driver was not found. Current"
+            " platform is 'linux'.",
+        ),
+    ):
+      litert_lm.Backend.NPU()
+
+    self.assertIn(
+        "could not load the NVIDIA driver library libcuda.so.1: no such file",
+        "\n".join(logs.output),
+    )
+
+  def test_npu_backend_explicit_dir_skips_nvidia(self):
+    self._install_nvidia_sdk(self._install_nvidia_dispatch_lib())
+
+    with mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll:
+      npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir="my_custom_dir")
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, "my_custom_dir")
+    mock_cdll.assert_not_called()
+
+  def _install_pypi_package(
+      self, site_dir: pathlib.Path, name: str, files: Sequence[str]
+  ) -> None:
+    """Installs a PyPI package that holds the empty `files` in `site_dir`."""
+    dist_info_dir = site_dir / f"{name}-1.0.dist-info"
+    dist_info_dir.mkdir()
+    (dist_info_dir / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+    (dist_info_dir / "RECORD").write_text(
+        "".join(f"{file},,\n" for file in files)
+    )
+    for file in files:
+      (site_dir / file).parent.mkdir(parents=True, exist_ok=True)
+      (site_dir / file).touch()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="linux_cuda_12",
+          platform="linux",
+          driver_lib="libcuda.so.1",
+          cuda_runtime_package="nvidia_cuda_runtime_cu12",
+          cuda_runtime_lib="nvidia/cuda_runtime/lib/libcudart.so.12",
+          tensorrt_rtx_package="tensorrt_rtx_cu12_libs",
+          tensorrt_rtx_lib="tensorrt_rtx_libs/libtensorrt_rtx.so.1",
+          unused_lib="tensorrt_rtx_libs/libtensorrt_onnxparser_rtx.so.1",
+      ),
+      dict(
+          testcase_name="windows_cuda_12",
+          platform="win32",
+          driver_lib="nvcuda.dll",
+          cuda_runtime_package="nvidia_cuda_runtime_cu12",
+          cuda_runtime_lib="nvidia/cuda_runtime/bin/cudart64_12.dll",
+          tensorrt_rtx_package="tensorrt_rtx_cu12_libs",
+          tensorrt_rtx_lib="tensorrt_rtx_libs/tensorrt_rtx_1_7.dll",
+          unused_lib="tensorrt_rtx_libs/tensorrt_onnxparser_rtx_1_7.dll",
+      ),
+      dict(
+          testcase_name="windows_cuda_13",
+          platform="win32",
+          driver_lib="nvcuda.dll",
+          cuda_runtime_package="nvidia_cuda_runtime",
+          cuda_runtime_lib="nvidia/cu13/bin/arm64/cudart64_13.dll",
+          tensorrt_rtx_package="tensorrt_rtx_cu13_libs",
+          tensorrt_rtx_lib="tensorrt_rtx_libs/tensorrt_rtx_1_7.dll",
+          unused_lib="tensorrt_rtx_libs/tensorrt_onnxparser_rtx_1_7.dll",
+      ),
+  )
+  def test_npu_backend_loads_nvidia_runtime_libs(
+      self,
+      platform: str,
+      driver_lib: str,
+      cuda_runtime_package: str,
+      cuda_runtime_lib: str,
+      tensorrt_rtx_package: str,
+      tensorrt_rtx_lib: str,
+      unused_lib: str,
+  ):
+    self._install_nvidia_sdk(self._install_nvidia_dispatch_lib())
+    site_dir = pathlib.Path(self.create_tempdir().full_path)
+    self._install_pypi_package(
+        site_dir, tensorrt_rtx_package, [tensorrt_rtx_lib, unused_lib]
+    )
+    self._install_pypi_package(
+        site_dir, cuda_runtime_package, [cuda_runtime_lib]
+    )
+
+    with (
+        mock.patch.object(sys, "platform", platform),
+        mock.patch.object(sys, "path", [str(site_dir), *sys.path]),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+    ):
+      litert_lm.Backend.NPU()
+
+    # TensorRT-RTX needs the CUDA runtime, so the CUDA runtime is loaded first.
+    self.assertEqual(
+        mock_cdll.mock_calls,
+        [
+            mock.call(driver_lib),
+            mock.call(str(site_dir / cuda_runtime_lib)),
+            mock.call(str(site_dir / tensorrt_rtx_lib)),
+        ],
+    )
+
+  def test_npu_backend_explicit_nvidia_dir_loads_runtime_libs(self):
+    dispatch_lib_dir = str(self._install_nvidia_dispatch_lib())
+    cuda_runtime_lib = "nvidia/cuda_runtime/lib/libcudart.so.12"
+    site_dir = pathlib.Path(self.create_tempdir().full_path)
+    self._install_pypi_package(
+        site_dir, "nvidia_cuda_runtime_cu12", [cuda_runtime_lib]
+    )
+
+    with (
+        mock.patch.object(sys, "path", [str(site_dir), *sys.path]),
+        mock.patch.object(ctypes, "CDLL", autospec=True) as mock_cdll,
+    ):
+      npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir=dispatch_lib_dir)
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, dispatch_lib_dir)
+    mock_cdll.assert_called_once_with(str(site_dir / cuda_runtime_lib))
+
+  def test_npu_backend_nvidia_runtime_lib_fails_to_load(self):
+    dispatch_lib_dir = str(self._install_nvidia_dispatch_lib())
+    cuda_runtime_lib = "nvidia/cuda_runtime/lib/libcudart.so.12"
+    site_dir = pathlib.Path(self.create_tempdir().full_path)
+    self._install_pypi_package(
+        site_dir, "nvidia_cuda_runtime_cu12", [cuda_runtime_lib]
+    )
+
+    with (
+        mock.patch.object(sys, "path", [str(site_dir), *sys.path]),
+        mock.patch.object(
+            ctypes, "CDLL", autospec=True, side_effect=OSError("bad library")
+        ),
+        self.assertLogs(level="WARNING") as logs,
+    ):
+      npu = litert_lm.Backend.NPU(litert_dispatch_lib_dir=dispatch_lib_dir)
+
+    self.assertEqual(npu.litert_dispatch_lib_dir, dispatch_lib_dir)
+    self.assertIn(
+        f"Could not load {site_dir / cuda_runtime_lib} of the"
+        " nvidia-cuda-runtime-cu12 package: bad library",
+        "\n".join(logs.output),
+    )
 
   def test_engine_init_with_legacy_backend_class(self):
     with warnings.catch_warnings(record=True) as w:
@@ -302,7 +1108,11 @@ class EngineTest(LiteRtLmTestBase):
       self.assertIsNotNone(engine)
       self.assertIsNotNone(conversation)
       message = conversation.send_message("Hello world!")
+      self.assertIsInstance(message, litert_lm.Message)
+      self.assertEqual(str(message), self._EXPECTED_RESPONSE)
 
+      # The returned message also tells how the turn ended.
+      self.assertIn(message.finish_reason, ("stop", "max_tokens"))
       expected_message = {
           "role": "assistant",
           "content": [{"type": "text", "text": self._EXPECTED_RESPONSE}],
@@ -327,11 +1137,15 @@ class EngineTest(LiteRtLmTestBase):
     ):
       self.assertIsNotNone(engine)
       self.assertIsNotNone(conversation)
-      stream = conversation.send_message_async("Hello world!")
-      text_pieces = self._extract_text(stream)
+      *chunks, end_of_turn = conversation.send_message_async("Hello world!")
+      text_pieces = self._extract_text(chunks)
 
       self.assertEqual("".join(text_pieces), self._EXPECTED_RESPONSE)
       self.assertLen(text_pieces, 6)
+      self.assertTrue(all(chunk.finish_reason is None for chunk in chunks))
+      # The stream ends with a message without content that ends the turn.
+      self.assertEqual(end_of_turn, {"role": "assistant"})
+      self.assertIn(end_of_turn.finish_reason, ("stop", "max_tokens"))
 
   def test_conversation_send_message_async_cancel(self):
     with (
@@ -342,10 +1156,8 @@ class EngineTest(LiteRtLmTestBase):
 
       text_pieces = []
       for chunk in stream:
-        content_list = chunk.get("content", [])
-        for item in content_list:
-          if item.get("type") == "text":
-            text_pieces.append(item.get("text", ""))
+        if str(chunk):
+          text_pieces.append(str(chunk))
 
         # Cancel the process after receiving the first chunk.
         conversation.cancel_process()
@@ -357,22 +1169,72 @@ class EngineTest(LiteRtLmTestBase):
       # signal is processed by the background thread.
 
   def test_benchmark_class(self):
-    benchmark = litert_lm.Benchmark(
+    with litert_lm.Benchmark(
         self.model_path,
         litert_lm.Backend.CPU(),
         prefill_tokens=10,
         decode_tokens=10,
         cache_dir=":nocache",
-    )
-    self.assertIsInstance(benchmark, litert_lm.AbstractBenchmark)
-    result = benchmark.run()
-    self.assertIsInstance(result, litert_lm.BenchmarkInfo)
-    self.assertGreater(result.init_time_in_second, 0)
-    self.assertGreater(result.time_to_first_token_in_second, 0)
-    self.assertGreater(result.last_prefill_token_count, 0)
-    self.assertGreater(result.last_prefill_tokens_per_second, 0)
-    self.assertGreater(result.last_decode_token_count, 0)
-    self.assertGreater(result.last_decode_tokens_per_second, 0)
+    ) as benchmark:
+      self.assertIsInstance(benchmark, litert_lm.AbstractBenchmark)
+      result = benchmark.run()
+      self.assertIsInstance(result, litert_lm.BenchmarkInfo)
+      self.assertGreater(result.init_time_in_second, 0)
+      self.assertGreater(result.time_to_first_token_in_second, 0)
+      self.assertGreater(result.last_prefill_token_count, 0)
+      self.assertGreater(result.last_prefill_tokens_per_second, 0)
+      self.assertGreater(result.last_decode_token_count, 0)
+      self.assertGreater(result.last_decode_tokens_per_second, 0)
+
+  def test_benchmark_reuses_engine_across_runs(self):
+    lib = litert_lm._ffi._get_lib()
+    with (
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_create",
+            wraps=lib.litert_lm_engine_create,
+        ) as mock_engine_create,
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_delete",
+            wraps=lib.litert_lm_engine_delete,
+        ) as mock_engine_delete,
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_create_session",
+            wraps=lib.litert_lm_engine_create_session,
+        ) as mock_create_session,
+        mock.patch.object(
+            lib,
+            "litert_lm_session_delete",
+            wraps=lib.litert_lm_session_delete,
+        ) as mock_session_delete,
+    ):
+      with litert_lm.Benchmark(
+          self.model_path,
+          litert_lm.Backend.CPU(),
+          prefill_tokens=10,
+          decode_tokens=10,
+          cache_dir=":nocache",
+      ) as benchmark:
+        warmup_result = benchmark.run()
+        iter_result = benchmark.run()
+        self.assertIsInstance(warmup_result, litert_lm.BenchmarkInfo)
+        self.assertIsInstance(iter_result, litert_lm.BenchmarkInfo)
+        mock_engine_create.assert_called_once()
+        mock_engine_delete.assert_not_called()
+        self.assertEqual(mock_create_session.call_count, 2)
+        self.assertEqual(mock_session_delete.call_count, 2)
+
+      mock_engine_delete.assert_called_once()
+      benchmark.close()
+      mock_engine_delete.assert_called_once()
+
+      # Calling run() outside a context manager deterministically deletes the
+      # engine on completion.
+      benchmark.run()
+      self.assertEqual(mock_engine_create.call_count, 2)
+      self.assertEqual(mock_engine_delete.call_count, 2)
 
   def test_benchmark_class_with_thread_count(self):
     lib = litert_lm._ffi._get_lib()
@@ -394,28 +1256,153 @@ class EngineTest(LiteRtLmTestBase):
 
       mock_set_num_threads.assert_called_once_with(mock.ANY, 4)
 
-  def test_benchmark_class_with_enable_speculative_decoding(self):
+  def test_benchmark_class_with_head_chunked_attention_mib(self):
     lib = litert_lm._ffi._get_lib()
-    orig_set_spec = (
-        lib.litert_lm_engine_settings_set_enable_speculative_decoding
+    orig_fn = (
+        lib.litert_lm_experimental_engine_settings_set_head_chunked_attention_mib
     )
-    with mock.patch.object(
-        lib,
-        "litert_lm_engine_settings_set_enable_speculative_decoding",
-        autospec=True,
-        side_effect=orig_set_spec,
-    ) as mock_set_spec:
+    mock_set_head_chunked = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_experimental_engine_settings_set_head_chunked_attention_mib",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    benchmark_default = litert_lm.Benchmark(
+        self.model_path,
+        litert_lm.Backend.CPU(),
+        prefill_tokens=10,
+        decode_tokens=10,
+        cache_dir=":nocache",
+    )
+    benchmark_default.run()
+    mock_set_head_chunked.assert_not_called()
+
+    for value in (-1, 0, 512):
+      mock_set_head_chunked.reset_mock()
       benchmark = litert_lm.Benchmark(
           self.model_path,
           litert_lm.Backend.CPU(),
           prefill_tokens=10,
           decode_tokens=10,
           cache_dir=":nocache",
-          enable_speculative_decoding=False,
+          head_chunked_attention_mib=value,
+      )
+      benchmark.run()
+      mock_set_head_chunked.assert_called_once_with(mock.ANY, value)
+
+  def test_benchmark_class_with_kv_cache_type(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_fn = lib.litert_lm_experimental_engine_settings_set_kv_cache_type
+    mock_set_kv_cache_type = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_experimental_engine_settings_set_kv_cache_type",
+            autospec=True,
+            side_effect=orig_fn,
+        )
+    )
+
+    benchmark_default = litert_lm.Benchmark(
+        self.model_path,
+        litert_lm.Backend.CPU(),
+        prefill_tokens=10,
+        decode_tokens=10,
+        cache_dir=":nocache",
+    )
+    benchmark_default.run()
+    mock_set_kv_cache_type.assert_not_called()
+
+    for value in (
+        litert_lm.KvCacheType.DEFAULT,
+        litert_lm.KvCacheType.INT8,
+    ):
+      mock_set_kv_cache_type.reset_mock()
+      benchmark = litert_lm.Benchmark(
+          self.model_path,
+          litert_lm.Backend.CPU(),
+          prefill_tokens=10,
+          decode_tokens=10,
+          cache_dir=":nocache",
+          kv_cache_type=value,
+      )
+      benchmark.run()
+      mock_set_kv_cache_type.assert_called_once_with(mock.ANY, value.value)
+
+  def test_benchmark_class_with_enable_speculative_decoding(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_set_mode = lib.litert_lm_speculative_decoding_config_set_mode
+    with mock.patch.object(
+        lib,
+        "litert_lm_speculative_decoding_config_set_mode",
+        autospec=True,
+        side_effect=orig_set_mode,
+    ) as mock_set_mode:
+      with self.assertWarnsRegex(
+          DeprecationWarning, "enable_speculative_decoding is deprecated"
+      ):
+        benchmark = litert_lm.Benchmark(
+            self.model_path,
+            litert_lm.Backend.CPU(),
+            prefill_tokens=10,
+            decode_tokens=10,
+            cache_dir=":nocache",
+            enable_speculative_decoding=False,
+        )
+      benchmark.run()
+
+      # The deprecated flag maps to mode OFF.
+      mock_set_mode.assert_called_once_with(
+          mock.ANY, int(litert_lm.SpeculativeDecodingMode.OFF)
+      )
+
+  def test_benchmark_class_with_speculative_decoding_config(self):
+    lib = litert_lm._ffi._get_lib()
+    orig_set_config = (
+        lib.litert_lm_engine_settings_set_speculative_decoding_config
+    )
+    with mock.patch.object(
+        lib,
+        "litert_lm_engine_settings_set_speculative_decoding_config",
+        autospec=True,
+        side_effect=orig_set_config,
+    ) as mock_set_config:
+      benchmark = litert_lm.Benchmark(
+          self.model_path,
+          litert_lm.Backend.CPU(),
+          prefill_tokens=10,
+          decode_tokens=10,
+          cache_dir=":nocache",
+          speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+              mode=litert_lm.SpeculativeDecodingMode.OFF
+          ),
       )
       benchmark.run()
 
-      mock_set_spec.assert_called_once_with(mock.ANY, False)
+      mock_set_config.assert_called_once()
+
+  def test_benchmark_rejects_speculative_decoding_with_fixed_tokens(self):
+    for mode in (
+        litert_lm.SpeculativeDecodingMode.ON,
+        litert_lm.SpeculativeDecodingMode.ADAPTIVE,
+    ):
+      with self.subTest(mode=mode):
+        benchmark = litert_lm.Benchmark(
+            self.model_path,
+            litert_lm.Backend.CPU(),
+            prefill_tokens=10,
+            decode_tokens=10,
+            cache_dir=":nocache",
+            speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+                mode=mode
+            ),
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, r"INVALID_ARGUMENT.*fixed-token benchmarking"
+        ):
+          benchmark.run()
 
   def test_engine_abc_inheritance(self):
     with self._create_engine() as engine:
@@ -439,6 +1426,7 @@ class EngineTest(LiteRtLmTestBase):
 
       eos_token_ids = engine.eos_token_ids
       self.assertIsInstance(eos_token_ids, list)
+      self.assertNotEmpty(eos_token_ids)
       for stop_token_ids in eos_token_ids:
         self.assertIsInstance(stop_token_ids, list)
         self.assertTrue(
@@ -492,6 +1480,59 @@ class EngineTest(LiteRtLmTestBase):
     ):
       self.assertEqual(conversation.chat_template, tmpl)
 
+  def test_conversation_tools_without_system_message_gemma4_templates(self):
+    def get_weather(location: str) -> str:
+      """Get the current weather for a given location.
+
+      Args:
+        location: The city and state, e.g. San Francisco, CA.
+
+      Returns:
+        A string describing the weather.
+      """
+      return f"Sunny in {location}"
+
+    base_dir = (
+        pathlib.Path(FLAGS.test_srcdir)
+        / "litert_lm"
+    )
+    full_history_tmpl = (
+        base_dir / "models/gemma4/chat_template_e2b_e4b.jinja"
+    ).read_text(encoding="utf-8")
+    multi_prefill_tmpl = (
+        base_dir
+        / "runtime/components/testdata/google-gemma-4-multi-prefill.jinja"
+    ).read_text(encoding="utf-8")
+
+    with self._create_engine(max_num_tokens=200) as engine:
+      with engine.create_conversation(
+          tools=[get_weather],
+          chat_template=full_history_tmpl,
+          automatic_tool_calling=False,
+          max_output_tokens=1,
+      ) as conversation:
+        rendered = conversation.render_message_to_string("Hello world!")
+        self.assertIn("get_weather", rendered)
+        self.assertIn("Hello world!", rendered)
+        message = conversation.send_message("Hello world!")
+        self.assertEqual(message["role"], "assistant")
+
+      with engine.create_conversation(
+          tools=[get_weather],
+          chat_template=multi_prefill_tmpl,
+          automatic_tool_calling=False,
+          max_output_tokens=1,
+      ) as conversation:
+        # With a single-turn/multi-prefill template (`is_appending_to_prefill`),
+        # `RenderSingleTurnTemplate` first renders the preface alone with
+        # `messages=[]` and `tools=[get_weather]` before rendering the user
+        # turn.
+        rendered = conversation.render_message_to_string("Hello world!")
+        self.assertIn("get_weather", rendered)
+        self.assertIn("Hello world!", rendered)
+        message = conversation.send_message("Hello world!")
+        self.assertEqual(message["role"], "assistant")
+
   def test_create_conversation_with_filter_channel_content_from_kv_cache(self):
     with (
         self._create_engine() as engine,
@@ -500,6 +1541,206 @@ class EngineTest(LiteRtLmTestBase):
         ) as conversation,
     ):
       self.assertIsNotNone(conversation)
+
+  def _mock_speculative_decoding_set_mode(self):
+    lib = litert_lm._ffi._get_lib()
+    return mock.patch.object(
+        lib,
+        "litert_lm_speculative_decoding_config_set_mode",
+        autospec=True,
+        side_effect=lib.litert_lm_speculative_decoding_config_set_mode,
+    )
+
+  def _mock_session_config_set_speculative_decoding_config(self):
+    lib = litert_lm._ffi._get_lib()
+    return mock.patch.object(
+        lib,
+        "litert_lm_session_config_set_speculative_decoding_config",
+        autospec=True,
+        side_effect=lib.litert_lm_session_config_set_speculative_decoding_config,
+    )
+
+  def test_create_conversation_with_enable_speculative_decoding(self):
+    with self._mock_speculative_decoding_set_mode() as mock_set_mode:
+      with self._create_engine() as engine:
+        for enable, mode in (
+            (True, litert_lm.SpeculativeDecodingMode.ON),
+            (False, litert_lm.SpeculativeDecodingMode.OFF),
+        ):
+          mock_set_mode.reset_mock()
+          with self.assertWarnsRegex(
+              DeprecationWarning, "enable_speculative_decoding is deprecated"
+          ):
+            conversation = engine.create_conversation(
+                enable_speculative_decoding=enable
+            )
+          with conversation:
+            self.assertIsNotNone(conversation)
+          mock_set_mode.assert_called_once_with(mock.ANY, int(mode))
+
+  def test_create_session_with_enable_speculative_decoding(self):
+    with self._mock_speculative_decoding_set_mode() as mock_set_mode:
+      with self._create_engine() as engine:
+        for enable, mode in (
+            (True, litert_lm.SpeculativeDecodingMode.ON),
+            (False, litert_lm.SpeculativeDecodingMode.OFF),
+        ):
+          mock_set_mode.reset_mock()
+          with self.assertWarnsRegex(
+              DeprecationWarning, "enable_speculative_decoding is deprecated"
+          ):
+            session = engine.create_session(enable_speculative_decoding=enable)
+          with session:
+            self.assertIsNotNone(session)
+          mock_set_mode.assert_called_once_with(mock.ANY, int(mode))
+
+  def test_speculative_decoding_config_overrides_enable_speculative_decoding(
+      self,
+  ):
+    with self._mock_speculative_decoding_set_mode() as mock_set_mode:
+      with self._create_engine() as engine:
+        with self.assertWarns(DeprecationWarning):
+          session = engine.create_session(
+              enable_speculative_decoding=False,
+              speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+                  mode=litert_lm.SpeculativeDecodingMode.ADAPTIVE
+              ),
+          )
+        with session:
+          self.assertIsNotNone(session)
+        mock_set_mode.assert_called_once_with(
+            mock.ANY, int(litert_lm.SpeculativeDecodingMode.ADAPTIVE)
+        )
+
+  def test_create_conversation_with_speculative_decoding_config(self):
+    with (
+        self._mock_session_config_set_speculative_decoding_config() as mock_set,
+        self._mock_speculative_decoding_set_mode() as mock_set_mode,
+    ):
+      with self._create_engine() as engine:
+        with engine.create_conversation() as conversation:
+          self.assertIsNotNone(conversation)
+        mock_set.assert_not_called()
+
+        with engine.create_conversation(
+            speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+                mode=litert_lm.SpeculativeDecodingMode.ADAPTIVE
+            )
+        ) as conversation:
+          self.assertIsNotNone(conversation)
+        mock_set.assert_called_once()
+        mock_set_mode.assert_called_once_with(
+            mock.ANY, int(litert_lm.SpeculativeDecodingMode.ADAPTIVE)
+        )
+
+  def test_create_session_with_speculative_decoding_config(self):
+    with (
+        self._mock_session_config_set_speculative_decoding_config() as mock_set,
+        self._mock_speculative_decoding_set_mode() as mock_set_mode,
+    ):
+      with self._create_engine() as engine:
+        with engine.create_session() as session:
+          self.assertIsNotNone(session)
+        mock_set.assert_not_called()
+
+        # A config without a mode still overrides (nothing) and sets no mode.
+        with engine.create_session(
+            speculative_decoding_config=litert_lm.SpeculativeDecodingConfig()
+        ) as session:
+          self.assertIsNotNone(session)
+        mock_set.assert_called_once()
+        mock_set_mode.assert_not_called()
+
+        mock_set.reset_mock()
+        with engine.create_session(
+            speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+                mode=litert_lm.SpeculativeDecodingMode.OFF
+            )
+        ) as session:
+          self.assertIsNotNone(session)
+        mock_set.assert_called_once()
+        mock_set_mode.assert_called_once_with(
+            mock.ANY, int(litert_lm.SpeculativeDecodingMode.OFF)
+        )
+
+  def test_engine_with_speculative_decoding_config(self):
+    lib = litert_lm._ffi._get_lib()
+    with (
+        mock.patch.object(
+            lib,
+            "litert_lm_engine_settings_set_speculative_decoding_config",
+            autospec=True,
+            side_effect=lib.litert_lm_engine_settings_set_speculative_decoding_config,
+        ) as mock_set,
+        self._mock_speculative_decoding_set_mode() as mock_set_mode,
+    ):
+      with self._create_engine() as engine:
+        self.assertIsNone(engine.speculative_decoding_config)
+      mock_set.assert_not_called()
+
+      with self._create_engine(
+          speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+              mode=litert_lm.SpeculativeDecodingMode.OFF
+          )
+      ) as engine:
+        self.assertEqual(
+            engine.speculative_decoding_config.mode,
+            litert_lm.SpeculativeDecodingMode.OFF,
+        )
+      mock_set.assert_called_once()
+      mock_set_mode.assert_called_once_with(
+          mock.ANY, int(litert_lm.SpeculativeDecodingMode.OFF)
+      )
+
+  def test_engine_with_deprecated_enable_speculative_decoding(self):
+    with self._mock_speculative_decoding_set_mode() as mock_set_mode:
+      with self.assertWarnsRegex(
+          DeprecationWarning, "enable_speculative_decoding is deprecated"
+      ):
+        engine = self._create_engine(enable_speculative_decoding=False)
+      with engine:
+        pass
+      mock_set_mode.assert_called_once_with(
+          mock.ANY, int(litert_lm.SpeculativeDecodingMode.OFF)
+      )
+
+  def test_speculative_decoding_config_lenience(self):
+    lib = litert_lm._ffi._get_lib()
+    with mock.patch.object(
+        lib,
+        "litert_lm_speculative_decoding_config_set_lenience",
+        autospec=True,
+        side_effect=lib.litert_lm_speculative_decoding_config_set_lenience,
+    ) as mock_set_lenience:
+      with self._create_engine(
+          speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+              lenience=0.5
+          )
+      ) as engine:
+        mock_set_lenience.assert_called_once_with(mock.ANY, 0.5)
+        mock_set_lenience.reset_mock()
+        with engine.create_session(
+            speculative_decoding_config=litert_lm.SpeculativeDecodingConfig(
+                lenience=0.25
+            )
+        ) as session:
+          self.assertIsNotNone(session)
+        mock_set_lenience.assert_called_once_with(mock.ANY, 0.25)
+
+  def test_speculative_decoding_config_rejects_invalid_lenience(self):
+    for lenience in (-0.1, 1.1, float("nan")):
+      with self.subTest(lenience=lenience):
+        with self.assertRaises(ValueError):
+          litert_lm.SpeculativeDecodingConfig(lenience=lenience)
+
+  def test_speculative_decoding_config_rejects_invalid_mode(self):
+    with self.assertRaises(ValueError):
+      litert_lm.SpeculativeDecodingConfig(mode=1)  # pyrefly: ignore[bad-argument-type]
+
+  def test_speculative_decoding_mode_values_match_c_api(self):
+    self.assertEqual(int(litert_lm.SpeculativeDecodingMode.OFF), 0)
+    self.assertEqual(int(litert_lm.SpeculativeDecodingMode.ON), 1)
+    self.assertEqual(int(litert_lm.SpeculativeDecodingMode.ADAPTIVE), 2)
 
   def test_create_conversation_with_max_output_tokens_async(self):
     with (
@@ -518,7 +1759,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       user_message = litert_lm.Message.user("Hello world!")
       message = conversation.send_message(user_message)
-      self.assertEqual(message["role"], "assistant")
+      self.assertEqual(message.role, litert_lm.Role.MODEL)
 
   def test_conversation_send_contents_object(self):
     with (
@@ -527,7 +1768,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       user_contents = litert_lm.Contents.of("Hello world!")
       message = conversation.send_message(user_contents)
-      self.assertEqual(message["role"], "assistant")
+      self.assertEqual(message.role, litert_lm.Role.MODEL)
 
   def test_conversation_send_dict_message(self):
     with (
@@ -536,7 +1777,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       user_message = {"role": "user", "content": "Hello world!"}
       message = conversation.send_message(user_message)
-      self.assertEqual(message["role"], "assistant")
+      self.assertEqual(message.role, litert_lm.Role.MODEL)
 
   def test_conversation_with_thinking_config(self):
     thinking_config = litert_lm.ThinkingConfig(
@@ -579,6 +1820,89 @@ class EngineTest(LiteRtLmTestBase):
       conversation.send_message(user_message)
       self.assertEqual(conversation.token_count, 10)
 
+  def test_conversation_clone(self):
+    def get_weather(location: str) -> str:
+      """Gets weather for a location."""
+      return f"Weather in {location} is sunny."
+
+    messages = [litert_lm.Message.system("You are a helpful assistant.")]
+    extra_context = {"key": "value"}
+    thinking_config = litert_lm.ThinkingConfig(
+        enable_thinking=True, thinking_token_budget=10
+    )
+    sampler_config = litert_lm.SamplerConfig(
+        top_k=1, top_p=1.0, temperature=0.0, seed=42
+    )
+    constrained_config = litert_lm.ConstrainedDecodingConfig(enable=True)
+    tmpl = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}"
+
+    engine = self._create_engine(max_num_tokens=64)
+    with (
+        engine,
+        engine.create_conversation(
+            messages=messages,
+            tools=[get_weather],
+            automatic_tool_calling=False,
+            extra_context=extra_context,
+            thinking_config=thinking_config,
+            sampler_config=sampler_config,
+            max_output_tokens=2,
+            chat_template=tmpl,
+            constrained_decoding_config=constrained_config,
+            visual_token_budget=70,
+        ) as conversation,
+    ):
+      first_response = conversation.send_message("Hello")
+      self.assertIsNotNone(first_response)
+      token_count_after_first = conversation.token_count
+      self.assertGreater(token_count_after_first, 0)
+
+      with conversation.clone() as cloned:
+        self.assertIsInstance(cloned, litert_lm.Conversation)
+        self.assertEqual(cloned.messages, conversation.messages)
+        self.assertIsNot(cloned.messages, conversation.messages)
+        self.assertEqual(cloned.tools, conversation.tools)
+        self.assertIsNot(cloned.tools, conversation.tools)
+        self.assertEqual(
+            cloned.automatic_tool_calling, conversation.automatic_tool_calling
+        )
+        self.assertEqual(cloned.extra_context, conversation.extra_context)
+        self.assertIsNot(cloned.extra_context, conversation.extra_context)
+        self.assertEqual(cloned.thinking_config, conversation.thinking_config)
+        self.assertEqual(cloned.sampler_config, conversation.sampler_config)
+        self.assertEqual(
+            cloned.max_output_tokens, conversation.max_output_tokens
+        )
+        self.assertEqual(cloned.chat_template, conversation.chat_template)
+        self.assertEqual(
+            cloned.constrained_decoding_config,
+            conversation.constrained_decoding_config,
+        )
+        self.assertEqual(cloned.token_count, token_count_after_first)
+
+        orig_second = conversation.send_message("world")
+        cloned_second = cloned.send_message("world")
+        self.assertEqual(orig_second, cloned_second)
+
+  def test_conversation_clone_after_original_closed(self):
+    with self._create_engine(max_num_tokens=20) as engine:
+      conversation = engine.create_conversation(max_output_tokens=2)
+      conversation.send_message("Hello")
+      cloned = conversation.clone()
+      conversation.close()
+
+      with cloned:
+        response = cloned.send_message("world")
+        self.assertEqual(response.role, litert_lm.Role.MODEL)
+        self.assertNotEmpty(str(response))
+
+  def test_conversation_clone_when_closed_raises(self):
+    with self._create_engine() as engine:
+      conversation = engine.create_conversation()
+      conversation.close()
+      with self.assertRaisesRegex(RuntimeError, "Conversation is closed."):
+        conversation.clone()
+
   def test_conversation_get_benchmark_info(self):
     with (
         self._create_engine(enable_benchmark=True) as engine,
@@ -591,6 +1915,63 @@ class EngineTest(LiteRtLmTestBase):
       self.assertGreaterEqual(info.init_time_in_second, 0.0)
       self.assertGreater(info.last_prefill_token_count, 0)
       self.assertGreater(info.last_decode_token_count, 0)
+
+  def test_conversation_get_benchmark_info_without_benchmark_raises(self):
+    with (
+        self._create_engine() as engine,
+        engine.create_conversation() as conversation,
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          r"litert_lm_conversation_get_benchmark_info failed with status",
+      ):
+        conversation.get_benchmark_info()
+
+  def test_create_conversation_failure_raises_and_frees_config(self):
+    engine = self._create_engine()
+    lib = litert_lm._ffi._get_lib()
+    orig_config_delete = lib.litert_lm_conversation_config_delete
+    self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_conversation_create",
+            autospec=True,
+            return_value=litert_lm._ffi.StatusCode.INTERNAL,
+        )
+    )
+    mock_config_delete = self.enter_context(
+        mock.patch.object(
+            lib,
+            "litert_lm_conversation_config_delete",
+            autospec=True,
+            side_effect=orig_config_delete,
+        )
+    )
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"litert_lm_conversation_create failed with status INTERNAL \(13\)",
+    ):
+      engine.create_conversation()
+    mock_config_delete.assert_called_once()
+
+  def test_conversation_token_count_failure_raises(self):
+    with (
+        self._create_engine() as engine,
+        engine.create_conversation() as conversation,
+    ):
+      lib = litert_lm._ffi._get_lib()
+      with mock.patch.object(
+          lib,
+          "litert_lm_conversation_get_token_count",
+          autospec=True,
+          return_value=litert_lm._ffi.StatusCode.INTERNAL,
+      ):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"litert_lm_conversation_get_token_count failed with status"
+            r" INTERNAL \(13\)",
+        ):
+          _ = conversation.token_count
 
   def test_create_conversation_with_extra_context(self):
     extra_context = {"key": "value"}
@@ -630,6 +2011,37 @@ class EngineTest(LiteRtLmTestBase):
       self.assertEqual(responses.texts, [self._EXPECTED_RESPONSE])
       self.assertLen(responses.scores, 1)
       self.assertEmpty(responses.token_lengths)
+
+  def test_session_clone(self):
+    with (
+        self._create_engine() as engine,
+        engine.create_session() as session,
+    ):
+      session.run_prefill(["Hello", " world!"])
+      with session.clone() as cloned:
+        self.assertIsInstance(cloned, litert_lm.Session)
+        orig_responses = session.run_decode()
+        cloned_responses = cloned.run_decode()
+        self.assertEqual(orig_responses.texts, [self._EXPECTED_RESPONSE])
+        self.assertEqual(cloned_responses.texts, [self._EXPECTED_RESPONSE])
+
+  def test_session_clone_after_original_closed(self):
+    with self._create_engine() as engine:
+      session = engine.create_session()
+      session.run_prefill(["Hello", " world!"])
+      cloned = session.clone()
+      session.close()
+
+      with cloned:
+        cloned_responses = cloned.run_decode()
+        self.assertEqual(cloned_responses.texts, [self._EXPECTED_RESPONSE])
+
+  def test_session_clone_when_closed_raises(self):
+    with self._create_engine() as engine:
+      session = engine.create_session()
+      session.close()
+      with self.assertRaisesRegex(RuntimeError, "Session is closed."):
+        session.clone()
 
   def test_session_api_run_text_scoring_with_token_lengths(self):
     with (
@@ -674,6 +2086,24 @@ class EngineTest(LiteRtLmTestBase):
       self.assertIsInstance(scoring_responses.token_scores[0], list)
       for score in scoring_responses.token_scores[0]:
         self.assertIsInstance(score, float)
+
+  def test_session_api_scoring_matches_prefill(self):
+    with self._create_engine(max_num_tokens=16) as engine:
+      # Case A: Prefill "Hello", score " world again"
+      with engine.create_session() as s1:
+        s1.run_prefill(["Hello"])
+        res1 = s1.run_text_scoring([" world again"], store_token_lengths=True)
+        token_scores1 = res1.token_scores[0]
+        score_again_case_a = token_scores1[-1]
+
+      # Case B: Prefill "Hello world", score " again"
+      with engine.create_session() as s2:
+        s2.run_prefill(["Hello world"])
+        res2 = s2.run_text_scoring([" again"], store_token_lengths=True)
+        token_scores2 = res2.token_scores[0]
+        score_again_case_b = token_scores2[-1]
+
+      self.assertAlmostEqual(score_again_case_a, score_again_case_b, places=3)
 
   def test_session_api_run_decode_async(self):
     with (
@@ -723,8 +2153,7 @@ class EngineTest(LiteRtLmTestBase):
           "Hello world!",
           repetition_penalty_config=repetition_penalty_config,
       )
-      self.assertIn("role", message)
-      self.assertEqual(message["role"], "assistant")
+      self.assertEqual(message.role, litert_lm.Role.MODEL)
 
   def test_conversation_send_message_async_with_repetition_penalty_config(self):
     repetition_penalty_config = litert_lm.RepetitionPenaltyConfig(
@@ -757,8 +2186,7 @@ class EngineTest(LiteRtLmTestBase):
           "Hello world!",
           no_repeat_ngram_config=no_repeat_ngram_config,
       )
-      self.assertIn("role", message)
-      self.assertEqual(message["role"], "assistant")
+      self.assertEqual(message.role, litert_lm.Role.MODEL)
 
   def test_conversation_send_message_async_with_no_repeat_ngram_config(self):
     no_repeat_ngram_config = litert_lm.NoRepeatNgramConfig(
@@ -788,8 +2216,7 @@ class EngineTest(LiteRtLmTestBase):
           "Hello world!",
           suppress_tokens_config=suppress_tokens_config,
       )
-      self.assertIn("role", message)
-      self.assertEqual(message["role"], "assistant")
+      self.assertEqual(message.role, litert_lm.Role.MODEL)
 
   def test_conversation_send_message_async_with_suppress_tokens_config(self):
     suppress_tokens_config = litert_lm.SuppressTokensConfig(
@@ -812,10 +2239,9 @@ class EngineTest(LiteRtLmTestBase):
         engine.create_conversation() as conversation,
     ):
       message = conversation.send_message("Hello world!", max_output_tokens=1)
-      self.assertIn("role", message)
-      self.assertEqual(message["role"], "assistant")
+      self.assertEqual(message.role, litert_lm.Role.MODEL)
       # Response should be shorter because of max_output_tokens=1
-      text = "".join([c.get("text", "") for c in message.get("content", [])])
+      text = str(message)
       self.assertLess(len(text), 15)
 
   def test_conversation_send_message_async_with_max_output_tokens(self):
@@ -849,7 +2275,7 @@ class EngineTest(LiteRtLmTestBase):
     ):
       with self.assertRaisesRegex(
           ValueError,
-          "response_format cannot be used unless enable_response_format=True",
+          "response_format cannot be used unless constrained_decoding_config",
       ):
         conversation.send_message(
             "What is the capital of France?",
@@ -858,7 +2284,7 @@ class EngineTest(LiteRtLmTestBase):
 
       with self.assertRaisesRegex(
           ValueError,
-          "response_format cannot be used unless enable_response_format=True",
+          "response_format cannot be used unless constrained_decoding_config",
       ):
         # We must iterate the generator to trigger the exception
         next(
@@ -867,6 +2293,56 @@ class EngineTest(LiteRtLmTestBase):
                 response_format=litert_lm.ResponseFormat.regex("[0-9]{3}"),
             )
         )
+
+  def test_create_conversation_enable_constrained_decoding(self):
+    lib = litert_lm._ffi._get_lib()
+    with (
+        mock.patch.object(
+            lib,
+            "litert_lm_conversation_config_set_enable_constrained_decoding",
+            wraps=lib.litert_lm_conversation_config_set_enable_constrained_decoding,
+        ) as mock_set_enable_constrained,
+        mock.patch.object(
+            lib,
+            "litert_lm_conversation_config_set_constraint_provider",
+            wraps=lib.litert_lm_conversation_config_set_constraint_provider,
+        ) as mock_set_constraint_provider,
+    ):
+      with (
+          self._create_engine() as engine,
+          engine.create_conversation(
+              constrained_decoding_config=litert_lm.ConstrainedDecodingConfig(
+                  enable=True
+              )
+          ) as conv,
+      ):
+        self.assertIsNotNone(conv)
+        mock_set_enable_constrained.assert_called_once()
+        args, _ = mock_set_enable_constrained.call_args
+        self.assertTrue(args[1])
+
+      mock_set_enable_constrained.reset_mock()
+      mock_set_constraint_provider.reset_mock()
+
+      with (
+          self._create_engine() as engine,
+          engine.create_conversation(
+              constrained_decoding_config=litert_lm.ConstrainedDecodingConfig(
+                  enable=True,
+                  provider=litert_lm.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+              )
+          ) as conv,
+      ):
+        self.assertIsNotNone(conv)
+        mock_set_constraint_provider.assert_called_once()
+        provider_args, _ = mock_set_constraint_provider.call_args
+        self.assertEqual(
+            provider_args[1],
+            litert_lm.LiteRtLmConstraintProviderType.LL_GUIDANCE.value,
+        )
+        mock_set_enable_constrained.assert_called_once()
+        args, _ = mock_set_enable_constrained.call_args
+        self.assertTrue(args[1])
 
 
 class FunctionCallingTest(LiteRtLmTestBase):
@@ -902,6 +2378,58 @@ class FunctionCallingTest(LiteRtLmTestBase):
       stream = conversation.send_message_async(user_message)
       text_pieces = self._extract_text(stream)
       self.assertNotEmpty(text_pieces)
+
+  def test_send_message_with_tool_choice(self):
+    lib = litert_lm._ffi._get_lib()
+    with (
+        mock.patch.object(
+            lib,
+            "litert_lm_conversation_optional_args_set_tool_choice",
+            wraps=lib.litert_lm_conversation_optional_args_set_tool_choice,
+        ) as mock_set_tool_choice,
+        self._create_engine(max_num_tokens=64) as engine,
+        engine.create_conversation(max_output_tokens=2) as conversation,
+    ):
+      conversation.send_message("Hello")
+      mock_set_tool_choice.assert_not_called()
+
+      conversation.send_message("Hello", tool_choice="auto")
+      mock_set_tool_choice.assert_called_once()
+      self.assertEqual(mock_set_tool_choice.call_args.args[1], '"auto"')
+
+      mock_set_tool_choice.reset_mock()
+      self._extract_text(
+          conversation.send_message_async(
+              "Hello",
+              tool_choice={
+                  "type": "function",
+                  "function": {"name": "get_weather"},
+              },
+          )
+      )
+      mock_set_tool_choice.assert_called_once()
+      self.assertEqual(
+          mock_set_tool_choice.call_args.args[1],
+          '{"type": "function", "function": {"name": "get_weather"}}',
+      )
+
+  def test_send_message_with_invalid_tool_choice(self):
+    with (
+        self._create_engine() as engine,
+        engine.create_conversation() as conversation,
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "tool_choice must be a str or Mapping"
+      ):
+        conversation.send_message("Hello", tool_choice=1)  # pyrefly: ignore[bad-argument-type]
+
+      with self.assertRaisesRegex(
+          ValueError, "tool_choice must be a str or Mapping"
+      ):
+        next(conversation.send_message_async("Hello", tool_choice=1))  # pyrefly: ignore[bad-argument-type]
+
+      with self.assertRaisesRegex(RuntimeError, "Unsupported tool_choice"):
+        conversation.send_message("Hello", tool_choice="sometimes")
 
 
 if __name__ == "__main__":

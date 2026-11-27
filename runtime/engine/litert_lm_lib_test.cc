@@ -14,9 +14,14 @@
 
 #include "runtime/engine/litert_lm_lib.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>  // NOLINT
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <streambuf>
@@ -25,21 +30,36 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/log/absl_check.h"  // from @com_google_absl
+#include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/log/log_sink_registry.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/escaping.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "nlohmann/json.hpp"  // from @nlohmann_json
+#include "runtime/components/prompt_template.h"
+#include "runtime/conversation/conversation.h"
+#include "runtime/conversation/io_types.h"
+#include "runtime/engine/engine.h"
 #include "runtime/engine/engine_settings.h"
 #include "runtime/engine/io_types.h"
 #include "runtime/executor/executor_settings_base.h"
 #include "runtime/executor/llm_executor_settings.h"
+#include "runtime/executor/mtp_gating_policy.h"
+#include "runtime/executor/speculative_decoding_mode.h"
+#include "runtime/proto/engine.pb.h"
+#include "runtime/proto/sampler_params.pb.h"
 #include "runtime/util/test_utils.h"  // IWYU pragma: keep
+#include "support/tokenizer/tokenizer.h"
 
 namespace litert {
 namespace lm {
 namespace {
 
 using ::nlohmann::json;
+using ::testing::Optional;
 using ::testing::status::StatusIs;
 class CooptStdout {
  public:
@@ -204,6 +224,209 @@ TEST(LiteRtLmLibTest, RunLiteRtLmWithEmptyModelPathReturnsError) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+// Returns a LitertLmMetrics with one prefill and one decode turn, an "Init
+// Executor" phase of `init_phase` and the given peak memory usage.
+LitertLmMetrics CreateMetrics(
+    absl::Duration init_phase, float peak_mem_mb, float peak_private_mb,
+    std::optional<float> peak_accelerator_mb = std::nullopt) {
+  BenchmarkInfo benchmark_info((proto::BenchmarkParams()));
+  ABSL_CHECK_OK(benchmark_info.InitPhaseRecord(
+      BenchmarkInfo::InitPhase::kExecutor, init_phase));
+  ABSL_CHECK_OK(benchmark_info.TimePrefillTurnStart());
+  ABSL_CHECK_OK(benchmark_info.TimePrefillTurnEnd(/*num_prefill_tokens=*/128));
+  ABSL_CHECK_OK(benchmark_info.TimeDecodeTurnStart());
+  ABSL_CHECK_OK(benchmark_info.TimeDecodeTurnEnd(/*num_decode_tokens=*/32));
+
+  LitertLmMetrics metrics;
+  metrics.benchmark_info = benchmark_info;
+  metrics.peak_mem_mb = peak_mem_mb;
+  metrics.peak_private_mb = peak_private_mb;
+  metrics.peak_accelerator_mb = peak_accelerator_mb;
+  return metrics;
+}
+
+// Returns the median of the given values, computed independently from the
+// implementation under test.
+double MedianOf(std::vector<double> values) {
+  std::sort(values.begin(), values.end());
+  return values.size() % 2 == 1
+             ? values[values.size() / 2]
+             : (values[values.size() / 2 - 1] + values[values.size() / 2]) / 2;
+}
+
+TEST(ComputeMedianMetricsTest, NoMetrics) {
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics({});
+
+  EXPECT_EQ(aggregated.num_iterations, 0);
+  EXPECT_THAT(aggregated.init_phases, testing::IsEmpty());
+  EXPECT_THAT(aggregated.prefill_tokens_per_sec, testing::IsEmpty());
+  EXPECT_THAT(aggregated.decode_tokens_per_sec, testing::IsEmpty());
+  EXPECT_FALSE(aggregated.time_to_first_token_sec.has_value());
+  EXPECT_FALSE(aggregated.peak_mem_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_private_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_accelerator_mb.has_value());
+  EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb, testing::IsEmpty());
+}
+
+TEST(ComputeMedianMetricsTest, OddNumberOfIterations) {
+  const std::vector<LitertLmMetrics> metrics = {
+      CreateMetrics(absl::Milliseconds(300), /*peak_mem_mb=*/300.0f,
+                    /*peak_private_mb=*/30.0f, /*peak_accelerator_mb=*/30.0f),
+      CreateMetrics(absl::Milliseconds(100), /*peak_mem_mb=*/100.0f,
+                    /*peak_private_mb=*/10.0f, /*peak_accelerator_mb=*/10.0f),
+      CreateMetrics(absl::Milliseconds(200), /*peak_mem_mb=*/200.0f,
+                    /*peak_private_mb=*/20.0f, /*peak_accelerator_mb=*/20.0f),
+  };
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  EXPECT_EQ(aggregated.num_iterations, 3);
+  EXPECT_THAT(
+      aggregated.init_phases,
+      testing::ElementsAre(testing::Pair(
+          BenchmarkInfo::InitPhaseToString(BenchmarkInfo::InitPhase::kExecutor),
+          absl::Milliseconds(200))));
+  EXPECT_EQ(aggregated.peak_mem_mb, 200.0f);
+  EXPECT_EQ(aggregated.peak_private_mb, 20.0f);
+  EXPECT_EQ(aggregated.peak_accelerator_mb, 20.0f);
+
+  std::vector<double> prefill_speeds;
+  std::vector<double> decode_speeds;
+  std::vector<double> times_to_first_token;
+  for (const LitertLmMetrics& metric : metrics) {
+    prefill_speeds.push_back(metric.benchmark_info->GetPrefillTokensPerSec(0));
+    decode_speeds.push_back(metric.benchmark_info->GetDecodeTokensPerSec(0));
+    times_to_first_token.push_back(
+        metric.benchmark_info->GetTimeToFirstToken());
+  }
+  EXPECT_THAT(aggregated.prefill_tokens_per_sec,
+              testing::ElementsAre(MedianOf(prefill_speeds)));
+  EXPECT_THAT(aggregated.decode_tokens_per_sec,
+              testing::ElementsAre(MedianOf(decode_speeds)));
+  ASSERT_TRUE(aggregated.time_to_first_token_sec.has_value());
+  EXPECT_EQ(*aggregated.time_to_first_token_sec,
+            MedianOf(times_to_first_token));
+}
+
+TEST(ComputeMedianMetricsTest, EvenNumberOfIterationsAveragesMiddleValues) {
+  const std::vector<LitertLmMetrics> metrics = {
+      CreateMetrics(absl::Milliseconds(100), /*peak_mem_mb=*/100.0f,
+                    /*peak_private_mb=*/10.0f, /*peak_accelerator_mb=*/10.0f),
+      CreateMetrics(absl::Milliseconds(400), /*peak_mem_mb=*/400.0f,
+                    /*peak_private_mb=*/40.0f, /*peak_accelerator_mb=*/40.0f),
+      CreateMetrics(absl::Milliseconds(200), /*peak_mem_mb=*/200.0f,
+                    /*peak_private_mb=*/20.0f, /*peak_accelerator_mb=*/20.0f),
+      CreateMetrics(absl::Milliseconds(300), /*peak_mem_mb=*/300.0f,
+                    /*peak_private_mb=*/30.0f, /*peak_accelerator_mb=*/30.0f),
+  };
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  EXPECT_EQ(aggregated.num_iterations, 4);
+  EXPECT_THAT(
+      aggregated.init_phases,
+      testing::ElementsAre(testing::Pair(
+          BenchmarkInfo::InitPhaseToString(BenchmarkInfo::InitPhase::kExecutor),
+          absl::Milliseconds(250))));
+  EXPECT_EQ(aggregated.peak_mem_mb, 250.0f);
+  EXPECT_EQ(aggregated.peak_private_mb, 25.0f);
+  EXPECT_EQ(aggregated.peak_accelerator_mb, 25.0f);
+}
+
+TEST(ComputeMedianMetricsTest, MetricsWithoutBenchmarkInfoAreSkipped) {
+  std::vector<LitertLmMetrics> metrics = {
+      CreateMetrics(absl::Milliseconds(100), /*peak_mem_mb=*/0.0f,
+                    /*peak_private_mb=*/0.0f),
+      CreateMetrics(absl::Milliseconds(200), /*peak_mem_mb=*/0.0f,
+                    /*peak_private_mb=*/0.0f),
+  };
+  metrics.push_back(LitertLmMetrics());
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  EXPECT_EQ(aggregated.num_iterations, 3);
+  EXPECT_THAT(
+      aggregated.init_phases,
+      testing::ElementsAre(testing::Pair(
+          BenchmarkInfo::InitPhaseToString(BenchmarkInfo::InitPhase::kExecutor),
+          absl::Milliseconds(150))));
+  // Peak memory is not reported unless --report_peak_memory_footprint is set.
+  EXPECT_FALSE(aggregated.peak_mem_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_private_mb.has_value());
+  EXPECT_FALSE(aggregated.peak_accelerator_mb.has_value());
+  EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb, testing::IsEmpty());
+}
+
+// Returns a LitertLmMetrics with only the accelerator memory fields populated.
+LitertLmMetrics CreateAcceleratorMetrics(float peak_accelerator_mb,
+                                         float local_mb, float non_local_mb) {
+  LitertLmMetrics metrics;
+  metrics.peak_accelerator_mb = peak_accelerator_mb;
+  metrics.peak_accelerator_breakdown_mb = {{"local", local_mb},
+                                           {"non-local", non_local_mb}};
+  return metrics;
+}
+
+TEST(ComputeMedianMetricsTest, AcceleratorMemoryMedianIncludesBreakdown) {
+  const std::vector<LitertLmMetrics> metrics = {
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/300.0f,
+                               /*local_mb=*/250.0f, /*non_local_mb=*/50.0f),
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/100.0f,
+                               /*local_mb=*/80.0f, /*non_local_mb=*/20.0f),
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/200.0f,
+                               /*local_mb=*/150.0f, /*non_local_mb=*/50.0f),
+  };
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  EXPECT_EQ(aggregated.num_iterations, 3);
+  EXPECT_EQ(aggregated.peak_accelerator_mb, 200.0f);
+  // Each category is aggregated independently.
+  EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb,
+              testing::ElementsAre(testing::Pair("local", 150.0f),
+                                   testing::Pair("non-local", 50.0f)));
+}
+
+TEST(ComputeMedianMetricsTest, AcceleratorMemoryIgnoresUnsupportedIterations) {
+  std::vector<LitertLmMetrics> metrics = {
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/400.0f,
+                               /*local_mb=*/400.0f, /*non_local_mb=*/0.0f),
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/200.0f,
+                               /*local_mb=*/200.0f, /*non_local_mb=*/0.0f),
+  };
+  // An iteration on which accelerator memory tracking was unsupported leaves
+  // the metric unset and must not drag the median down.
+  metrics.push_back(LitertLmMetrics());
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  EXPECT_EQ(aggregated.num_iterations, 3);
+  EXPECT_EQ(aggregated.peak_accelerator_mb, 300.0f);
+  EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb,
+              testing::ElementsAre(testing::Pair("local", 300.0f),
+                                   testing::Pair("non-local", 0.0f)));
+}
+
+TEST(ComputeMedianMetricsTest, AcceleratorMemoryAggregatesSupportedZero) {
+  // Zero is a real measurement on a supported platform (e.g. a CPU-only run)
+  // and must be aggregated rather than treated as unsupported.
+  const std::vector<LitertLmMetrics> metrics = {
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/0.0f,
+                               /*local_mb=*/0.0f, /*non_local_mb=*/0.0f),
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/0.0f,
+                               /*local_mb=*/0.0f, /*non_local_mb=*/0.0f),
+      CreateAcceleratorMetrics(/*peak_accelerator_mb=*/90.0f,
+                               /*local_mb=*/90.0f, /*non_local_mb=*/0.0f),
+  };
+
+  const AggregatedLitertLmMetrics aggregated = ComputeMedianMetrics(metrics);
+
+  EXPECT_EQ(aggregated.peak_accelerator_mb, 0.0f);
+  EXPECT_THAT(aggregated.peak_accelerator_breakdown_mb,
+              testing::ElementsAre(testing::Pair("local", 0.0f),
+                                   testing::Pair("non-local", 0.0f)));
+}
+
 // Following tests are for various model file metadata and tokenizer types.
 // They are not exhaustive, but designed to test a variety of scenarios.
 // If metadata or tokenizer types are not handled properly, these tests could
@@ -219,6 +442,136 @@ TEST(LiteRtLmLibTest, RunLiteRtLmWithValidModelPath) {
   // test litertlm file, we only run 32 tokens.
   settings.max_num_tokens = 32;
   EXPECT_OK(RunLiteRtLm(settings));
+}
+
+TEST(LiteRtLmLibTest,
+     RunLiteRtLmAsyncPrefillOverflowReturnsErrorAndUnregistersLogSink) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  const std::filesystem::path log_sink_path =
+      std::filesystem::path(testing::TempDir()) / "async_overflow_sink.log";
+  std::filesystem::remove(log_sink_path);
+
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.async = true;
+  settings.max_num_tokens = 10;
+  settings.input_prompt =
+      "Hello world Hello world Hello world Hello world Hello world";
+  settings.log_sink_file = log_sink_path.string();
+
+  EXPECT_THAT(
+      RunLiteRtLm(settings),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               testing::HasSubstr("Exceeding the maximum number of tokens")));
+
+  // Verify the log sink was unregistered on the error return path.
+  ABSL_LOG(INFO) << "PostErrorLogSinkSentinel";
+  std::ifstream log_file(log_sink_path);
+  ASSERT_TRUE(log_file.is_open());
+  const std::string log_contents((std::istreambuf_iterator<char>(log_file)),
+                                 std::istreambuf_iterator<char>());
+  EXPECT_THAT(log_contents,
+              testing::Not(testing::HasSubstr("PostErrorLogSinkSentinel")));
+}
+
+TEST(LiteRtLmLibTest, RunLiteRtLmAsyncBenchmarkPrefillOverflowReturnsError) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.async = true;
+  settings.benchmark = true;
+  settings.max_num_tokens = 10;
+  settings.benchmark_prefill_tokens = 20;
+  settings.benchmark_decode_tokens = 4;
+
+  EXPECT_THAT(
+      RunLiteRtLm(settings),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               testing::HasSubstr("Exceeding the maximum number of tokens")));
+}
+
+// An Engine whose engine-wide `WaitUntilDone(timeout)` always reports that its
+// total deadline expired, as it does after a CPU prefill longer than the
+// deadline (b/587577768). It only stands in for the `engine` argument of
+// `RunSingleTurnConversation`; the conversation runs on a real engine.
+class DeadlineExpiredEngine : public Engine {
+ public:
+  explicit DeadlineExpiredEngine(const Engine& real_engine)
+      : real_engine_(real_engine) {}
+
+  absl::StatusOr<std::unique_ptr<Engine::Session>> CreateSession(
+      const SessionConfig& session_config) override {
+    return absl::UnimplementedError("Not used by the test.");
+  }
+
+  absl::Status WaitUntilDone(absl::Duration timeout) override {
+    return absl::DeadlineExceededError("Engine-wide deadline expired.");
+  }
+
+  const EngineSettings& GetEngineSettings() const override {
+    return real_engine_.GetEngineSettings();
+  }
+
+  const support::Tokenizer& GetTokenizer() const override {
+    return real_engine_.GetTokenizer();
+  }
+
+  absl::StatusOr<AudioExecutorProperties> GetAudioExecutorProperties()
+      const override {
+    return absl::UnimplementedError("Not used by the test.");
+  }
+
+  absl::StatusOr<VisionExecutorProperties> GetVisionExecutorProperties()
+      const override {
+    return absl::UnimplementedError("Not used by the test.");
+  }
+
+ private:
+  const Engine& real_engine_;
+};
+
+TEST(LiteRtLmLibTest,
+     RunSingleTurnConversationAsyncDoesNotWaitOnEngineWideDeadline) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+  settings.disable_cache = true;
+  settings.async = true;
+  settings.max_num_tokens = 32;
+  settings.max_output_tokens = 4;
+  ASSERT_OK_AND_ASSIGN(const EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Engine> engine,
+                       CreateEngine(settings, engine_settings));
+  ASSERT_OK_AND_ASSIGN(const ConversationConfig conversation_config,
+                       ConversationConfig::Builder()
+                           .SetSessionConfig(CreateSessionConfig(settings))
+                           .Build(*engine));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Conversation> conversation,
+                       Conversation::Create(*engine, conversation_config));
+  std::vector<InputData> input_data;
+  input_data.push_back(InputText("Hello"));
+  ASSERT_OK_AND_ASSIGN(const json content_list,
+                       BuildContentList(input_data, settings));
+  DeadlineExpiredEngine deadline_expired_engine(*engine);
+
+  // The async turn waits on the conversation's session (a stall timeout), so
+  // an expired engine-wide deadline doesn't fail it.
+  EXPECT_OK(RunSingleTurnConversation(content_list, settings,
+                                      &deadline_expired_engine,
+                                      conversation.get())
+                .status());
 }
 
 TEST(LiteRtLmLibTest, CreateEngineSuccess) {
@@ -296,6 +649,19 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_MaxNumTokens) {
   ASSERT_OK(engine_settings_or.status());
   EXPECT_EQ(engine_settings_or->GetMainExecutorSettings().GetMaxNumTokens(),
             1024);
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_VisualTokenBudget) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.visual_token_budget = 200;
+
+  auto engine_settings = CreateEngineSettings(settings);
+  ASSERT_OK(engine_settings.status());
+  EXPECT_EQ(engine_settings->GetMaxVisionTokensPerImage(), 200);
 }
 
 TEST(LiteRtLmLibTest, CreateEngineSettings_CacheConfig) {
@@ -384,6 +750,45 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_DisableWeightCache) {
       engine_settings.GetAudioExecutorSettings()->IsProgramCacheDisabled());
 }
 
+TEST(LiteRtLmLibTest, CreateEngineSettings_GpuUseIrModel) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "gpu";
+  settings.vision_backend = "gpu";
+  settings.audio_backend = "gpu";
+  settings.gpu_use_ir_model = true;
+
+  auto engine_settings_or = CreateEngineSettings(settings);
+  ASSERT_OK(engine_settings_or.status());
+  const auto& engine_settings = *engine_settings_or;
+
+  EXPECT_THAT(engine_settings.GetMainExecutorSettings().UseIrModel(),
+              Optional(true));
+  ASSERT_TRUE(engine_settings.GetVisionExecutorSettings().has_value());
+  EXPECT_THAT(engine_settings.GetVisionExecutorSettings()->UseIrModel(),
+              Optional(true));
+  ASSERT_TRUE(engine_settings.GetAudioExecutorSettings().has_value());
+  EXPECT_THAT(engine_settings.GetAudioExecutorSettings()->UseIrModel(),
+              Optional(true));
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_GpuUseIrModelDefault) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "gpu";
+
+  auto engine_settings_or = CreateEngineSettings(settings);
+  ASSERT_OK(engine_settings_or.status());
+  EXPECT_EQ(engine_settings_or->GetMainExecutorSettings().UseIrModel(),
+            std::nullopt);
+}
+
 TEST(LiteRtLmLibTest, CreateEngineSettings_CpuConfig) {
   const auto model_path =
       std::filesystem::path(::testing::SrcDir()) /
@@ -403,6 +808,57 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_CpuConfig) {
   EXPECT_EQ(cpu_config_or->number_of_threads, 8);
   EXPECT_TRUE(cpu_config_or->enable_ynnpack);
   EXPECT_EQ(cpu_config_or->prefill_chunk_size, 512);
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_LitertLibDirs) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "cpu";
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_TRUE(engine_settings.GetMainExecutorSettings()
+                  .GetLitertDispatchLibDir()
+                  .empty());
+  EXPECT_TRUE(engine_settings.GetMainExecutorSettings()
+                  .GetLitertCompilerLibDir()
+                  .empty());
+
+  settings.litert_dispatch_lib_dir = "/path/to/dispatch";
+  settings.litert_compiler_lib_dir = "/path/to/compiler";
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetLitertDispatchLibDir(),
+            "/path/to/dispatch");
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetLitertCompilerLibDir(),
+            "/path/to/compiler");
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_CustomBackendConfig) {
+  RegisterCustomBackend("custom_test_backend");
+  RegisterCustomBackend("other_custom_backend");
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "custom_test_backend";
+  settings.custom_backend_options = {{"custom_test_backend.num_threads", "64"},
+                                     {"custom_test_backend.max_clusters", "2"}};
+
+  auto engine_settings_or = CreateEngineSettings(settings);
+  ASSERT_OK(engine_settings_or.status());
+  const auto& main_settings = engine_settings_or->GetMainExecutorSettings();
+  EXPECT_EQ(main_settings.GetCustomBackendOption("num_threads"), "64");
+  EXPECT_EQ(main_settings.GetCustomBackendOption("max_clusters"), "2");
+  EXPECT_EQ(main_settings.GetCustomBackendOption("unset_key"), std::nullopt);
+
+  settings.custom_backend_options = {
+      {"other_custom_backend.num_threads", "64"}};
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(LiteRtLmLibTest, CreateEngineSettings_GpuConfig) {
@@ -444,6 +900,173 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_AdvancedSettings) {
   EXPECT_TRUE(advanced->enable_profiling);
 }
 
+TEST(LiteRtLmLibTest, CreateEngineSettings_SpeculativeDecoding) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+
+  // By default, the engine's mode is unset (off) and the policy keeps its
+  // defaults.
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetSpeculativeDecodingConfig().mode, std::nullopt);
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings()
+                .GetEffectiveSpeculativeDecodingMode(),
+            SpeculativeDecodingMode::kOff);
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings()
+                .GetAdvancedSettings()
+                .value_or(AdvancedSettings())
+                .mtp_gating_config,
+            std::nullopt);
+
+  // The mode is the engine's default.
+  settings.speculative_decoding_mode = SpeculativeDecodingMode::kAdaptive;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetSpeculativeDecodingConfig().mode,
+            SpeculativeDecodingMode::kAdaptive);
+
+  // The deprecated boolean means kOn, unless a mode is set.
+  settings.enable_speculative_decoding = true;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetSpeculativeDecodingConfig().mode,
+            SpeculativeDecodingMode::kAdaptive);
+  settings.speculative_decoding_mode = std::nullopt;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetSpeculativeDecodingConfig().mode,
+            SpeculativeDecodingMode::kOn);
+
+  settings.mtp_gating_half_life = 8;
+  settings.mtp_gating_forced_switch_period = 16;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  const auto& advanced =
+      engine_settings.GetMainExecutorSettings().GetAdvancedSettings();
+  ASSERT_TRUE(advanced.has_value());
+  // Unset flags keep the policy defaults.
+  MtpGatingConfig expected_config;
+  expected_config.ema_half_life_steps = 8;
+  expected_config.forced_switch_period = 16;
+  EXPECT_EQ(advanced->mtp_gating_config, expected_config);
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_InvalidMtpGatingOverride) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.mtp_gating_probe_length = 0;
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_SamplerSeedRequiresSamplerOverride) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  // On its own, the seed would be replaced by the model's default sampler
+  // parameters, so it is rejected rather than silently ignored.
+  settings.sampler_seed = 7;
+  EXPECT_THAT(CreateEngineSettings(settings),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  settings.sampler_top_k = 40;
+  EXPECT_OK(CreateEngineSettings(settings));
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_RejectsInvalidSamplerOverrides) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings base;
+  base.model_path = model_path.string();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  for (int top_k : {0, -1}) {
+    LiteRtLmSettings settings = base;
+    settings.sampler_top_k = top_k;
+    EXPECT_THAT(CreateEngineSettings(settings),
+                StatusIs(absl::StatusCode::kInvalidArgument))
+        << top_k;
+  }
+  for (double top_p : {-0.1, 1.1, nan}) {
+    LiteRtLmSettings settings = base;
+    settings.sampler_top_p = top_p;
+    EXPECT_THAT(CreateEngineSettings(settings),
+                StatusIs(absl::StatusCode::kInvalidArgument))
+        << top_p;
+  }
+  for (double temperature : {-0.1, nan, inf}) {
+    LiteRtLmSettings settings = base;
+    settings.sampler_temperature = temperature;
+    EXPECT_THAT(CreateEngineSettings(settings),
+                StatusIs(absl::StatusCode::kInvalidArgument))
+        << temperature;
+  }
+
+  // Boundary values are accepted.
+  LiteRtLmSettings settings = base;
+  settings.sampler_top_k = 1;
+  settings.sampler_top_p = 0.0;
+  settings.sampler_temperature = 0.0;
+  EXPECT_OK(CreateEngineSettings(settings));
+  settings.sampler_top_p = 1.0;
+  EXPECT_OK(CreateEngineSettings(settings));
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_SamplerTopKRaisesGpuMaxTopK) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  settings.backend = "gpu";
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  ASSERT_OK_AND_ASSIGN(
+      GpuConfig gpu_config,
+      engine_settings.GetMainExecutorSettings().GetBackendConfig<GpuConfig>());
+  const uint32_t default_max_top_k = gpu_config.max_top_k;
+
+  // A smaller k keeps the default capacity.
+  settings.sampler_top_k = 1;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  ASSERT_OK_AND_ASSIGN(
+      gpu_config,
+      engine_settings.GetMainExecutorSettings().GetBackendConfig<GpuConfig>());
+  EXPECT_EQ(gpu_config.max_top_k, default_max_top_k);
+
+  settings.sampler_top_k = default_max_top_k + 36;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  ASSERT_OK_AND_ASSIGN(
+      gpu_config,
+      engine_settings.GetMainExecutorSettings().GetBackendConfig<GpuConfig>());
+  EXPECT_EQ(gpu_config.max_top_k, default_max_top_k + 36);
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_InvalidSpeculativeLenience) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  for (const float lenience :
+       {-0.1f, 1.1f, std::numeric_limits<float>::quiet_NaN()}) {
+    settings.speculative_lenience = lenience;
+    EXPECT_THAT(CreateEngineSettings(settings),
+                StatusIs(absl::StatusCode::kInvalidArgument))
+        << lenience;
+  }
+  for (const float lenience : {0.0f, 0.5f, 1.0f}) {
+    settings.speculative_lenience = lenience;
+    EXPECT_OK(CreateEngineSettings(settings)) << lenience;
+  }
+}
+
 TEST(LiteRtLmLibTest, CreateEngineSettings_BenchmarkParams) {
   const auto model_path =
       std::filesystem::path(::testing::SrcDir()) /
@@ -463,6 +1086,25 @@ TEST(LiteRtLmLibTest, CreateEngineSettings_BenchmarkParams) {
   EXPECT_EQ(engine_settings_or->GetBenchmarkParams()->num_decode_tokens(), 64);
 }
 
+TEST(LiteRtLmLibTest, CreateEngineSettings_EnableDebugger) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_FALSE(engine_settings.GetEnableDebugger());
+
+  settings.cache_dir = "/tmp/cache";
+  settings.enable_debugger = true;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_TRUE(engine_settings.GetEnableDebugger());
+  EXPECT_EQ(engine_settings.GetMainExecutorSettings().GetCacheDir(),
+            "/tmp/cache");
+}
+
 TEST(LiteRtLmLibTest, CreateSessionConfig_Default) {
   LiteRtLmSettings settings;
   SessionConfig config = CreateSessionConfig(settings);
@@ -471,6 +1113,62 @@ TEST(LiteRtLmLibTest, CreateSessionConfig_Default) {
   EXPECT_EQ(config.GetSamplerBackend(), Backend::UNSPECIFIED);
   EXPECT_FALSE(config.VisionModalityEnabled());
   EXPECT_FALSE(config.AudioModalityEnabled());
+}
+
+TEST(LiteRtLmLibTest, CreateSessionConfig_InheritsSpeculativeDecodingMode) {
+  // The mode is the engine's default; the session inherits it.
+  LiteRtLmSettings settings;
+  settings.speculative_decoding_mode = SpeculativeDecodingMode::kAdaptive;
+  EXPECT_EQ(CreateSessionConfig(settings).GetSpeculativeDecodingConfig().mode,
+            std::nullopt);
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettings_SpeculativeLenience) {
+  const auto model_path =
+      std::filesystem::path(::testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+  LiteRtLmSettings settings;
+  settings.model_path = model_path.string();
+  ASSERT_OK_AND_ASSIGN(EngineSettings engine_settings,
+                       CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetSpeculativeDecodingConfig().lenience,
+            std::nullopt);
+
+  // The lenience is the engine's default; the session inherits it.
+  settings.speculative_lenience = 0.25f;
+  ASSERT_OK_AND_ASSIGN(engine_settings, CreateEngineSettings(settings));
+  EXPECT_EQ(engine_settings.GetSpeculativeDecodingConfig().lenience, 0.25f);
+  EXPECT_EQ(
+      CreateSessionConfig(settings).GetSpeculativeDecodingConfig().lenience,
+      std::nullopt);
+}
+
+TEST(LiteRtLmLibTest, CreateSessionConfig_SamplerOverrides) {
+  LiteRtLmSettings settings;
+  EXPECT_EQ(CreateSessionConfig(settings).GetSamplerParams().type(),
+            proto::SamplerParameters::TYPE_UNSPECIFIED);
+
+  settings.sampler_top_k = 40;
+  settings.sampler_temperature = 0.8;
+  settings.sampler_seed = 7;
+  const proto::SamplerParameters params =
+      CreateSessionConfig(settings).GetSamplerParams();
+  EXPECT_EQ(params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(params.k(), 40);
+  EXPECT_FLOAT_EQ(params.p(), 1.0f);
+  EXPECT_FLOAT_EQ(params.temperature(), 0.8f);
+  EXPECT_EQ(params.seed(), 7);
+
+  // `--sampler_top_p` / `--sampler_temperature` without `--sampler_top_k`
+  // request stochastic sampling, so top-k must not default to 1 (greedy).
+  LiteRtLmSettings temperature_only;
+  temperature_only.sampler_temperature = 0.8;
+  const proto::SamplerParameters temperature_params =
+      CreateSessionConfig(temperature_only).GetSamplerParams();
+  EXPECT_EQ(temperature_params.type(), proto::SamplerParameters::TOP_P);
+  EXPECT_EQ(temperature_params.k(), 40);
+  EXPECT_FLOAT_EQ(temperature_params.p(), 1.0f);
+  EXPECT_FLOAT_EQ(temperature_params.temperature(), 0.8f);
 }
 
 TEST(LiteRtLmLibTest, RunLiteRtLmWithInferredGemma3ModelType) {
@@ -621,6 +1319,191 @@ TEST(PrintMessageTest, StreamingTransitionChannelToContent) {
   EXPECT_EQ(coopt.GetOutput(),
             ColorBlue("[/thought]") + "\n" + ColorYellow("Final answer."));
   EXPECT_EQ(active_channel, "");
+}
+
+TEST(LiteRtLmLibTest, CreateEngineSettingsAppendChunksValidation) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings valid;
+  valid.model_path = model_path.string();
+  valid.backend = "cpu";
+  valid.disable_cache = true;
+  valid.benchmark = true;
+  valid.benchmark_prefill_tokens = 256;
+  valid.benchmark_decode_tokens = 256;
+  valid.benchmark_append_chunks = 4;
+  ASSERT_OK_AND_ASSIGN(const EngineSettings engine_settings,
+                       CreateEngineSettings(valid));
+  ASSERT_TRUE(engine_settings.GetBenchmarkParams().has_value());
+
+  LiteRtLmSettings invalid = valid;
+  invalid.benchmark_append_chunks = -1;
+  EXPECT_THAT(CreateEngineSettings(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  invalid = valid;
+  invalid.benchmark = false;
+  EXPECT_THAT(CreateEngineSettings(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  invalid = valid;
+  invalid.use_session = true;
+  EXPECT_THAT(CreateEngineSettings(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  invalid = valid;
+  invalid.multi_turns = true;
+  EXPECT_THAT(CreateEngineSettings(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  invalid = valid;
+  invalid.input_prompt = "";
+  EXPECT_THAT(CreateEngineSettings(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  invalid = valid;
+  invalid.score_target_text = "target";
+  EXPECT_THAT(CreateEngineSettings(invalid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // test_lm.litertlm's default template does not support incremental prefill.
+  EXPECT_THAT(RunLiteRtLm(valid),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(LiteRtLmLibTest, LogMultiPrefillBenchmarkMetricsToLogSink) {
+  const std::filesystem::path log_sink_path =
+      std::filesystem::path(testing::TempDir()) / "multi_prefill_benchmark.log";
+  std::filesystem::remove(log_sink_path);
+
+  proto::BenchmarkParams params;
+  params.set_num_prefill_tokens(256);
+  params.set_num_decode_tokens(256);
+  BenchmarkInfo info(params);
+  for (int chunk = 0; chunk < 4; ++chunk) {
+    ABSL_CHECK_OK(info.TimePrefillTurnStart());
+    ABSL_CHECK_OK(info.TimePrefillTurnEnd(256));
+  }
+  ABSL_CHECK_OK(info.TimePrefillTurnStart());
+  ABSL_CHECK_OK(info.TimePrefillTurnEnd(5));
+  ABSL_CHECK_OK(info.TimeDecodeTurnStart());
+  ABSL_CHECK_OK(info.TimeDecodeTurnEnd(256));
+
+  LiteRtLmSettings settings;
+  settings.backend = "gpu";
+  settings.benchmark = true;
+  settings.benchmark_prefill_tokens = 256;
+  settings.benchmark_decode_tokens = 256;
+  settings.benchmark_append_chunks = 4;
+  settings.log_sink_file = log_sink_path.string();
+
+  {
+    FileLogSink sink(log_sink_path.string());
+    absl::AddLogSink(&sink);
+    LogBenchmarkInfo(info, settings);
+    absl::RemoveLogSink(&sink);
+  }
+
+  std::ifstream log_file(log_sink_path);
+  ASSERT_TRUE(log_file.is_open());
+  const std::string log_contents((std::istreambuf_iterator<char>(log_file)),
+                                 std::istreambuf_iterator<char>());
+  EXPECT_THAT(
+      log_contents,
+      testing::HasSubstr(
+          "] Benchmark flags: "
+          "benchmark_prefill_tokens=256,benchmark_decode_tokens=256,"
+          "backend=gpu,append_chunks=4\n"));
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_THAT(
+        log_contents,
+        testing::HasSubstr(absl::StrCat("] Prefill speed turn ", i, ": ")));
+  }
+  EXPECT_THAT(log_contents, testing::HasSubstr("] Decode speed turn 0: "));
+  EXPECT_THAT(log_contents,
+              testing::Not(testing::HasSubstr("] Decode speed turn 1:")));
+}
+
+constexpr absl::string_view kMultiPrefillTestTemplate = R"jinja(
+{%- if is_appending_to_prefill -%}
+  {%- if is_first_part -%}<start_of_turn>{{ message.role + '\n' }}{%- endif -%}
+  {%- if message.content is string -%}{{ message.content }}
+  {%- else -%}{%- for item in message.content -%}{{ item.text }}{%- endfor -%}
+  {%- endif -%}
+  {%- if is_last_part -%}{{- '<end_of_turn>\n' -}}{%- endif -%}
+{%- endif -%}
+{%- if add_generation_prompt -%}{{- '<start_of_turn>model\n' -}}{%- endif -%}
+)jinja";
+
+TEST(LiteRtLmLibTest, RunSingleTurnConversationWithAppendChunks) {
+  const std::filesystem::path model_path =
+      std::filesystem::path(testing::SrcDir()) /
+      "litert_lm/runtime/testdata/test_lm.litertlm";
+
+  LiteRtLmSettings base_settings;
+  base_settings.model_path = model_path.string();
+  base_settings.backend = "cpu";
+  base_settings.disable_cache = true;
+  base_settings.benchmark = true;
+  base_settings.max_num_tokens = 128;
+  base_settings.benchmark_prefill_tokens = 8;
+  base_settings.benchmark_decode_tokens = 4;
+  base_settings.benchmark_append_chunks = 4;
+
+  ASSERT_OK_AND_ASSIGN(const EngineSettings engine_settings,
+                       CreateEngineSettings(base_settings));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Engine> engine,
+                       CreateEngine(base_settings, engine_settings));
+  ASSERT_OK_AND_ASSIGN(
+      const std::vector<int> closing_token_ids,
+      const_cast<support::Tokenizer&>(engine->GetTokenizer())
+          .TextToTokenIds("<end_of_turn>\n<start_of_turn>model\n"));
+  std::vector<InputData> inputs;
+  inputs.push_back(InputText(base_settings.input_prompt));
+  ASSERT_OK_AND_ASSIGN(const json content_list,
+                       BuildContentList(inputs, base_settings));
+
+  SessionConfig session_config = CreateSessionConfig(base_settings);
+  *session_config.GetMutableLlmModelType().mutable_gemma3() = {};
+
+  for (const bool async_mode : {true, false}) {
+    SCOPED_TRACE(absl::StrCat("async=", async_mode));
+    LiteRtLmSettings settings = base_settings;
+    settings.async = async_mode;
+    ASSERT_OK_AND_ASSIGN(
+        const ConversationConfig config,
+        ConversationConfig::Builder()
+            .SetSessionConfig(session_config)
+            .SetOverwritePromptTemplate(
+                PromptTemplate(kMultiPrefillTestTemplate))
+            .Build(*engine));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<Conversation> conversation,
+                         Conversation::Create(*engine, config));
+
+    ASSERT_OK_AND_ASSIGN(
+        const Message reply,
+        RunSingleTurnConversation(content_list, settings, engine.get(),
+                                  conversation.get()));
+    EXPECT_EQ(reply.value("role", ""), "assistant");
+
+    ASSERT_OK_AND_ASSIGN(const BenchmarkInfo benchmark_info,
+                         conversation->GetBenchmarkInfo());
+    ASSERT_EQ(benchmark_info.GetTotalPrefillTurns(), 5);
+    for (int turn = 0; turn < 4; ++turn) {
+      ASSERT_OK_AND_ASSIGN(const BenchmarkTurnData prefill_turn,
+                           benchmark_info.GetPrefillTurn(turn));
+      EXPECT_EQ(prefill_turn.num_tokens, 8);
+    }
+    ASSERT_OK_AND_ASSIGN(const BenchmarkTurnData closing_prefill_turn,
+                         benchmark_info.GetPrefillTurn(4));
+    EXPECT_EQ(closing_prefill_turn.num_tokens, closing_token_ids.size());
+    ASSERT_EQ(benchmark_info.GetTotalDecodeTurns(), 1);
+    ASSERT_OK_AND_ASSIGN(const BenchmarkTurnData decode_turn,
+                         benchmark_info.GetDecodeTurn(0));
+    EXPECT_EQ(decode_turn.num_tokens, 4);
+  }
 }
 
 }  // namespace

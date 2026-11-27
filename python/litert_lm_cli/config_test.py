@@ -14,6 +14,7 @@
 """Tests for the LiteRT-LM CLI configuration manager."""
 
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -54,6 +55,16 @@ class ConfigTest(parameterized.TestCase):
     # No file exists in the temp dir
     self.assertEqual(config.load_config(), config.AppConfig())
 
+  def test_load_config_no_file_caching(self):
+    # When config.json does not exist, default AppConfig is cached in
+    # _CACHED_CONFIG.
+    cfg1 = config.load_config()
+    self.assertEqual(cfg1, config.AppConfig())
+    with mock.patch.object(os.path, "exists") as mock_exists:
+      cfg2 = config.load_config()
+      mock_exists.assert_not_called()
+      self.assertIs(cfg1, cfg2)
+
   def test_get_config_valid(self):
     self._write_config(
         '{"default": {"backend": "gpu", "cpu_thread_count": 4}, "models":'
@@ -74,7 +85,9 @@ class ConfigTest(parameterized.TestCase):
         '{"default": {"audio_backend": "cpu", "vision_backend": "gpu",'
         ' "cache": "memory", "max_num_tokens": 1024, "temperature": 0.7,'
         ' "top_p": 0.9, "top_k": 40, "seed": 12345,'
-        ' "gpu_decode_steps_per_sync": 4, "speculative_decoding": true,'
+        ' "gpu_decode_steps_per_sync": 4, "head_chunked_attention_mib": 512,'
+        ' "kv_cache_type": "INT8",'
+        ' "speculative_decoding": true,'
         ' "thinking": true, "thinking_budget": 5, "activation_data_type":'
         ' "fp16"}}'
     )
@@ -91,6 +104,8 @@ class ConfigTest(parameterized.TestCase):
                 top_k=40,
                 seed=12345,
                 gpu_decode_steps_per_sync=4,
+                head_chunked_attention_mib=512,
+                kv_cache_type="INT8",
                 speculative_decoding=True,
                 thinking=True,
                 thinking_budget=5,
@@ -201,9 +216,40 @@ class ConfigTest(parameterized.TestCase):
           "default.gpu_decode_steps_per_sync: 0 is less than the minimum of 1",
       ),
       (
-          "speculative_decoding_not_bool",
+          "head_chunked_attention_mib_not_int",
+          '{"default": {"head_chunked_attention_mib": "512"}}',
+          "default.head_chunked_attention_mib: '512' is not of type 'integer'",
+      ),
+      (
+          "head_chunked_attention_mib_float",
+          '{"default": {"head_chunked_attention_mib": 1.5}}',
+          "default.head_chunked_attention_mib: 1.5 is not of type 'integer'",
+      ),
+      (
+          "head_chunked_attention_mib_bool",
+          '{"default": {"head_chunked_attention_mib": true}}',
+          "default.head_chunked_attention_mib: True is not of type 'integer'",
+      ),
+      (
+          "kv_cache_type_not_string",
+          '{"default": {"kv_cache_type": true}}',
+          "default.kv_cache_type: True is not of type 'string'",
+      ),
+      (
+          "kv_cache_type_invalid_enum",
+          '{"default": {"kv_cache_type": "fp16"}}',
+          (
+              "default.kv_cache_type: 'fp16' is not one of ['DEFAULT', 'INT8',"
+              " 'default', 'int8']"
+          ),
+      ),
+      (
+          "speculative_decoding_invalid",
           '{"default": {"speculative_decoding": "true"}}',
-          "default.speculative_decoding: 'true' is not of type 'boolean'",
+          (
+              "default.speculative_decoding: 'true' is not valid under any of"
+              " the given schemas"
+          ),
       ),
       (
           "thinking_not_bool",
@@ -299,13 +345,22 @@ class ConfigTest(parameterized.TestCase):
 
   def test_get_model_config_with_fallback_new_fields(self):
     self._write_config(
-        '{"default": {"audio_backend": "cpu", "temperature": 0.7},'
-        ' "models": {"m1": {"vision_backend": "gpu", "temperature": 0.2}}}'
+        '{"default": {"audio_backend": "cpu", "temperature": 0.7,'
+        ' "head_chunked_attention_mib": 512, "kv_cache_type": "INT8"},'
+        ' "models": {"m1": {"vision_backend": "gpu", "temperature": 0.2,'
+        ' "head_chunked_attention_mib": 0, "kv_cache_type": "DEFAULT"},'
+        ' "m2": {"vision_backend": "cpu"}}}'
     )
     result = config.get_model_config("m1")
     self.assertEqual(result.audio_backend, "cpu")
     self.assertEqual(result.vision_backend, "gpu")
     self.assertEqual(result.temperature, 0.2)
+    self.assertEqual(result.head_chunked_attention_mib, 0)
+    self.assertEqual(result.kv_cache_type, "DEFAULT")
+
+    fallback_result = config.get_model_config("m2")
+    self.assertEqual(fallback_result.head_chunked_attention_mib, 512)
+    self.assertEqual(fallback_result.kv_cache_type, "INT8")
 
   def test_get_config_unknown_key_ignored(self):
     self._write_config(
@@ -339,12 +394,30 @@ class ConfigTest(parameterized.TestCase):
                   "top_k": 40,
                   "seed": 12345,
                   "gpu_decode_steps_per_sync": 4,
+                  "head_chunked_attention_mib": -1,
+                  "kv_cache_type": "DEFAULT",
                   "speculative_decoding": True,
                   "thinking": True,
                   "thinking_budget": 5,
               },
               "models": {
-                  "m1": {"cpu_thread_count": 8, "cache": "disk"},
+                  "m1": {
+                      "cpu_thread_count": 8,
+                      "cache": "disk",
+                      "head_chunked_attention_mib": 0,
+                      "kv_cache_type": "int8",
+                  },
+              },
+          },
+      ),
+      (
+          "valid_speculative_modes",
+          {
+              "default": {"speculative_decoding": "adaptive"},
+              "models": {
+                  "m_on": {"speculative_decoding": "on"},
+                  "m_off": {"speculative_decoding": "off"},
+                  "m_bool": {"speculative_decoding": False},
               },
           },
       ),
@@ -362,8 +435,24 @@ class ConfigTest(parameterized.TestCase):
           {"default": {"gpu_decode_steps_per_sync": 0}},
       ),
       (
-          "invalid_speculative_bool",
-          {"default": {"speculative_decoding": "true"}},
+          "invalid_head_chunked_attention_mib_bool",
+          {"default": {"head_chunked_attention_mib": True}},
+      ),
+      (
+          "invalid_head_chunked_attention_mib_float",
+          {"default": {"head_chunked_attention_mib": 1.5}},
+      ),
+      (
+          "invalid_kv_cache_type_bool",
+          {"default": {"kv_cache_type": True}},
+      ),
+      (
+          "invalid_kv_cache_type_enum",
+          {"default": {"kv_cache_type": "fp8"}},
+      ),
+      (
+          "invalid_speculative_mode",
+          {"default": {"speculative_decoding": "always"}},
       ),
       (
           "invalid_thinking_bool",
@@ -410,7 +499,7 @@ class ConfigTest(parameterized.TestCase):
           f"Expected config_data {config_data} to fail validation with"
           f" {jsonschema_error}, but it passed custom validation.",
       )
-      path_str = ".".join(str(p) for p in jsonschema_path)
+      path_str = ".".join(str(p) for p in jsonschema_path)  # pyrefly: ignore[not-iterable]
       prefix = f"{path_str}: " if path_str else ""
       expected_err_prefix = f"config.json validation error: {prefix}"
       self.assertIn(expected_err_prefix, custom_error)
@@ -437,14 +526,6 @@ class ConfigTest(parameterized.TestCase):
         os.path.join(self.temp_dir.full_path, "config.json"),
     )
 
-  def test_load_config_with_custom_path_arg(self):
-    custom_path = os.path.join(self.temp_dir.full_path, "custom.json")
-    with open(custom_path, "w", encoding="utf-8") as f:
-      f.write('{"default": {"backend": "npu"}}')
-
-    app_cfg = config.load_config(custom_path)
-    self.assertEqual(app_cfg.default.backend, "npu")
-
   def test_load_config_with_set_config_path(self):
     custom_path = os.path.join(self.temp_dir.full_path, "custom.json")
     with open(custom_path, "w", encoding="utf-8") as f:
@@ -465,11 +546,8 @@ class ConfigTest(parameterized.TestCase):
     self.assertIn("Failed to parse my_custom.json", str(ctx.exception))
 
   def test_load_config_empty_file(self):
-    empty_path = os.path.join(self.temp_dir.full_path, "empty.json")
-    with open(empty_path, "w", encoding="utf-8") as f:
-      f.write("")
-
-    app_cfg = config.load_config(empty_path)
+    self._write_config("")
+    app_cfg = config.load_config()
     self.assertEqual(app_cfg, config.AppConfig())
 
   def test_load_config_dev_null(self):
